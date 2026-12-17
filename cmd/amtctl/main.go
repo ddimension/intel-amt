@@ -72,24 +72,34 @@ commands:
                     power control (local "off" needs -f)
   bootdev [status]  show next boot device and boot options
   bootdev pxe|disk|cdrom|ider|bios|none [sol] [cycle|reset|on]
-                    one-time boot override.
-                    Applies only to the next AMT-initiated power action
+                    one-time boot override for the NEXT boot only; afterwards
+                    the BIOS boot order applies again. ider = boot from the
+                    CD of a running "ider mount"/"kvm view cd=", bios = enter
+                    BIOS setup, none = clear. sol: BIOS output on SOL for
+                    that boot. cycle|reset|on: power action right away (hard,
+                    no OS shutdown); without it, reboot the host yourself
   bootdev https <https-url> [timeout=SEC] [cycle|reset|on] [-n]
                     One Click Recovery: UEFI HTTPS boot from a URL (AMT 16+,
                     needs ForceUEFIHTTPSBoot); user:pass@ in the URL is sent
                     as HTTP basic auth
   sol status        SOL/IDE-R redirection state
-  sol activate [nobios]  serial console via AMT (-H only); BIOS output on SOL is
-                    switched on for the session and back off afterwards; end with ~. at line
-                    start, ~? for help. Host side: getty on ttyS4
+  sol activate [nobios]
+                    serial console via AMT (-H only). Switches "BIOS output
+                    on SOL" on for the session and back off at the end
+                    (nobios: leave it). Survives host reboots; a dropped
+                    connection is re-established at once (every 200 ms).
+                    End with ~. at line start, ~? for help.
+                    Host side: getty and console=ttyS4
   ider status       same as sol status (shared redirection service)
   ider mount [cd=]<image.iso> [floppy=|floppy-rw=<image.img>] [graceful|now|reboot]
                     serve a local ISO as CD/DVD and/or a disk image (512 byte
-                    sectors; floppy-rw= writes into the image; > 1.44 MB as
-                    LS-120) as floppy drive
-                    to the host (-H only)
-                    until Ctrl-C; boot from it with "bootdev ider cycle".
-                    AMT 11+ presents it to the host as USB drive (USB-R)
+                    sectors, read-only; floppy-rw= writes into the image;
+                    > 1.44 MB as LS-120) to the host until Ctrl-C (-H only).
+                    When AMT attaches the drives: graceful (default) = at
+                    once if the host does not use the IDE-R device,
+                    now = at once, reboot = at the next reboot.
+                    Boot from the CD with "bootdev ider". AMT 11+ presents
+                    the drives as USB device (USB-R)
   sol|ider enable|disable [-n]
                     switch SOL or IDE-R/USB-R in the redirection service
   sol|ider listener on|off [-n]
@@ -107,18 +117,23 @@ commands:
                     report the host FQDN to AMT like LMS (local, AMTHI)
   hostname set [name=] [domain=] [shared=on|off] [osfqdn=]
                [dhcp-hostname=on|off] [ddns=on|off] [-n]
-  kvm view [gvncviewer|remmina|vncviewer] [via=redir|5900] [cd=ISO] [floppy=|floppy-rw=IMG]
-                  [ider=graceful|now|reboot] [sol]   + IDE-R and/or SOL console in the same call
+  kvm view [gvncviewer|remmina|vncviewer] [via=redir|5900] [cd=ISO]
+           [floppy=|floppy-rw=IMG] [ider=graceful|now|reboot] [sol[=nobios]]
                     start the proxy on a free port and open a viewer
                     (default: first found of gvncviewer, remmina,
-                    vncviewer); ends when the viewer is closed (-H)
+                    vncviewer); ends when the viewer is closed (-H).
+                    cd=/floppy=: IDE-R in the same call (see ider mount);
+                    sol: SOL console in this terminal (see sol activate),
+                    ~. ends everything. Without sol, "BIOS output on SOL"
+                    is switched off for the session (BIOS on screen) and
+                    restored afterwards. AMT reconnects are immediate
   kvm proxy [listen=ADDR:PORT] [via=redir|5900] [viewer[=NAME]] [cd=…] [floppy=…] [sol]
                     VNC proxy for standard clients (TigerVNC, gtk-vnc,
                     Remmina): translates AMT's RFB dialect, follows
                     resolution changes. Default listen 127.0.0.1:5910,
                     via redir (AMT login, 16994/16995); via 5900 uses
                     AMT_RFB_PASSWORD. Non-loopback listen needs
-                    AMT_PROXY_PASSWORD (-H)
+                    AMT_PROXY_PASSWORD (-H). Other options as kvm view
   kvm set [port5900=on|off] [optin=on|off] [timeout=MIN] [screen=N] [rfbpass]
                     KVM redirection; rfbpass prompts (or AMT_RFB_PASSWORD),
                     8 chars with upper, lower, digit and special character
