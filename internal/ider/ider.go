@@ -1,8 +1,10 @@
-// Package ider serves an ISO image to the host as a read-only CD/DVD drive
-// over Intel AMT IDE redirection (IDE-R). It follows MeshCommander's
-// amt-ider-ws implementation: AMT forwards the host's ATAPI commands, we
-// answer them from the image. Protocol integers are little endian, SCSI
-// fields big endian. Only the CD device is backed; the floppy has no medium.
+// Package ider serves images to the host as read-only CD/DVD and floppy
+// drives over Intel AMT IDE redirection (IDE-R; on AMT 11+ the host sees
+// them as USB drives, "USB-R"). It follows MeshCommander's amt-ider-ws
+// implementation: AMT forwards the host's ATAPI commands, we answer them
+// from the images. Protocol integers are little endian, SCSI fields big
+// endian. CD images use 2048 byte blocks, floppy images 512 byte sectors;
+// images of up to 1.44 MB are presented as floppy, larger ones as LS-120.
 package ider
 
 import (
@@ -53,29 +55,62 @@ type Stats struct {
 	BytesRead atomic.Int64
 }
 
-// Server answers IDE-R requests from one ISO image.
+// Medium is an image backing one of the two drives.
+type Medium struct {
+	R    io.ReaderAt
+	Size int64
+}
+
+// Server answers IDE-R requests from a CD and/or a floppy image.
 type Server struct {
-	r     *bufio.Reader
-	w     io.Writer
-	iso   io.ReaderAt
-	size  int64
-	Start int // StartOnReboot, StartGraceful or StartNow
-	Debug func(string, ...any)
-	Stats Stats
+	r      *bufio.Reader
+	w      io.Writer
+	CD     *Medium // 2048 byte blocks; nil = no medium
+	Floppy *Medium // 512 byte sectors; nil = no medium
+	Start  int     // StartOnReboot, StartGraceful or StartNow
+	Debug  func(string, ...any)
+	Stats  Stats
 	// Enabled is called once AMT confirmed the device toggle.
 	Enabled func()
 
 	outSeq, inSeq uint32
 	readBuf       int
+	writeBuf      int
+	// Pending rejected write: the host's data must be taken before the
+	// error status (on USB-R the transfer otherwise hangs).
+	writeDev  byte
+	writeLeft int
 }
 
-// New prepares a server for an image of the given size.
-func New(r io.Reader, w io.Writer, iso io.ReaderAt, size int64) *Server {
+// New prepares a server; set CD and/or Floppy before Run.
+func New(r io.Reader, w io.Writer) *Server {
 	br, ok := r.(*bufio.Reader)
 	if !ok {
 		br = bufio.NewReader(r)
 	}
-	return &Server{r: br, w: w, iso: iso, size: size, Start: StartGraceful}
+	return &Server{r: br, w: w, Start: StartGraceful}
+}
+
+// OpenFloppy opens a floppy/disk image (size a multiple of 512 bytes).
+func OpenFloppy(path string) (*os.File, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, 0, err
+	}
+	if st.Size() == 0 || st.Size()%512 != 0 {
+		f.Close()
+		return nil, 0, fmt.Errorf("%s: size %d is not a multiple of 512 bytes (not a disk image?)", path, st.Size())
+	}
+	if st.Size()>>9 > 0xffffffff {
+		f.Close()
+		return nil, 0, fmt.Errorf("%s: too large for a floppy drive", path)
+	}
+	return f, st.Size(), nil
 }
 
 // Open opens an ISO file and checks that it is usable as a CD image.
@@ -102,7 +137,21 @@ func (s *Server) logf(f string, a ...any) {
 	}
 }
 
-func (s *Server) blocks() uint32 { return uint32(s.size >> 11) }
+// medium returns the image of a drive, its block size and block count.
+func (s *Server) medium(dev byte) (m *Medium, shift uint, blocks uint32) {
+	if dev == devCD {
+		m, shift = s.CD, 11
+	} else {
+		m, shift = s.Floppy, 9
+	}
+	if m == nil {
+		return nil, shift, 0
+	}
+	return m, shift, uint32(m.Size >> shift)
+}
+
+// ls120 reports whether the floppy image is larger than 1.44 MB (2880 sectors).
+func (s *Server) ls120() bool { return s.Floppy != nil && s.Floppy.Size>>9 > 0xb40 }
 
 func (s *Server) send(cmd byte, data []byte, completed, dma bool) error {
 	attr := byte(0)
@@ -215,6 +264,10 @@ func (s *Server) handle(h []byte) error {
 		m := append(append(h, b...), extra...)
 		s.logf("ider < %x", m)
 		s.readBuf = int(binary.LittleEndian.Uint16(m[16:]))
+		s.writeBuf = int(binary.LittleEndian.Uint16(m[18:]))
+		if s.writeBuf <= 0 || s.writeBuf > 8192 {
+			s.writeBuf = 512
+		}
 		if proto := m[21]; proto != 0 {
 			return fmt.Errorf("IDE-R: unknown protocol %d", proto)
 		}
@@ -286,10 +339,32 @@ func (s *Server) handle(h []byte) error {
 		if _, err := s.readN(n); err != nil {
 			return err
 		}
-		// Writes are not supported (read-only medium).
-		return s.send(cmdCommandEnd, []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x87, 0x70, 3, 0, 0, 0, 0xa0, 0x51, 0x07, 0x27, 0}, true, false)
+		s.logf("ider < data from host, %d bytes (%d still announced)", n, s.writeLeft-n)
+		if s.writeLeft -= n; s.writeLeft > 0 {
+			return s.getDataFromHost()
+		}
+		// All data taken: reject the write (read-only media).
+		s.writeLeft = 0
+		return s.endError(s.writeDev, 0x07, 0x27, 0)
 	}
 	return fmt.Errorf("IDE-R: unknown message 0x%02x", h[0])
+}
+
+// getDataFromHost asks AMT for the next chunk of the host's write data.
+func (s *Server) getDataFromHost() error {
+	n := min(s.writeLeft, s.writeBuf)
+	return s.send(cmdGetDataFromHost, []byte{0, byte(n), byte(n >> 8), 0, 0xb5, 0, 0, 0, byte(n), byte(n >> 8), s.writeDev, 0x58, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, false, false)
+}
+
+// rejectWrite takes the host's write data (n blocks) and then reports
+// "write protected", like MeshCommander but in chunks of the write buffer.
+func (s *Server) rejectWrite(dev byte, n uint32) error {
+	_, shift, _ := s.medium(dev)
+	if n == 0 {
+		return s.endError(dev, 0x07, 0x27, 0)
+	}
+	s.writeDev, s.writeLeft = dev, int(n)<<shift
+	return s.getDataFromHost()
 }
 
 // toggle asks AMT to attach the IDE-R device to the host.
@@ -307,24 +382,32 @@ var (
 	modeSenseCD1D            = []byte{0x00, 0x12, 0x01, 0x80, 0x00, 0x00, 0x00, 0x00, 0x1D, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
 	modeSenseCD2A            = []byte{0x00, 0x20, 0x01, 0x80, 0x00, 0x00, 0x00, 0x00, 0x2a, 0x18, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
 	modeSenseCD3F            = []byte{0x00, 0x28, 0x01, 0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x06, 0x00, 0xff, 0x00, 0x00, 0x00, 0x00, 0x2a, 0x18, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
-	cdProfileList            = []byte{0x00, 0x00, 0x03, 0x04, 0x00, 0x08, 0x01, 0x00}
-	cdCore                   = []byte{0x00, 0x01, 0x03, 0x04, 0x00, 0x00, 0x00, 0x02}
-	cdMorphing               = []byte{0x00, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x00}
-	cdRemovable              = []byte{0x00, 0x03, 0x03, 0x04, 0x29, 0x00, 0x00, 0x02}
-	cdRandom                 = []byte{0x00, 0x10, 0x01, 0x08, 0x00, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00, 0x00}
-	cdRead                   = []byte{0x00, 0x1E, 0x03, 0x00}
-	cdPowerMgmt              = []byte{0x01, 0x00, 0x03, 0x00}
-	cdTimeout                = []byte{0x01, 0x05, 0x03, 0x00}
-	cdPerformance            = []byte{0x00, 0x00, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00}
+	// Floppy (<= 1.44 MB) and LS-120 pages, write protected (byte 3 = 0x80).
+	modeSenseFloppyErrorRecovery = []byte{0x00, 0x12, 0x24, 0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x0A, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00}
+	modeSenseLS120ErrorRecovery  = []byte{0x00, 0x12, 0x31, 0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x0A, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00}
+	modeSenseFloppyDisk          = []byte{0x00, 0x26, 0x24, 0x80, 0x00, 0x00, 0x00, 0x00, 0x05, 0x1E, 0x04, 0xB0, 0x02, 0x12, 0x02, 0x00, 0x00, 0x50, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xD0, 0x00, 0x00}
+	modeSenseLS120Disk           = []byte{0x00, 0x26, 0x31, 0x80, 0x00, 0x00, 0x00, 0x00, 0x05, 0x1E, 0x10, 0xA9, 0x08, 0x20, 0x02, 0x00, 0x03, 0xC3, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xD0, 0x00, 0x00}
+	modeSenseFloppy3F            = []byte{0x00, 0x5c, 0x24, 0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x0a, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x16, 0x00, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x12, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xa0, 0x00, 0x00, 0x00, 0x05, 0x1e, 0x04, 0xb0, 0x02, 0x12, 0x02, 0x00, 0x00, 0x50, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xd0, 0x00, 0x00, 0x08, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x06, 0x00, 0x00, 0x00, 0x11, 0x24, 0x31}
+	modeSenseLS1203F             = []byte{0x00, 0x5c, 0x24, 0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x0a, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x16, 0x00, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x12, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xa0, 0x00, 0x00, 0x00, 0x05, 0x1E, 0x10, 0xA9, 0x08, 0x20, 0x02, 0x00, 0x03, 0xC3, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xD0, 0x00, 0x00, 0x08, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x06, 0x00, 0x00, 0x00, 0x11, 0x24, 0x31}
+	cdProfileList                = []byte{0x00, 0x00, 0x03, 0x04, 0x00, 0x08, 0x01, 0x00}
+	cdCore                       = []byte{0x00, 0x01, 0x03, 0x04, 0x00, 0x00, 0x00, 0x02}
+	cdMorphing                   = []byte{0x00, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x00}
+	cdRemovable                  = []byte{0x00, 0x03, 0x03, 0x04, 0x29, 0x00, 0x00, 0x02}
+	cdRandom                     = []byte{0x00, 0x10, 0x01, 0x08, 0x00, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00, 0x00}
+	cdRead                       = []byte{0x00, 0x1E, 0x03, 0x00}
+	cdPowerMgmt                  = []byte{0x01, 0x00, 0x03, 0x00}
+	cdTimeout                    = []byte{0x01, 0x05, 0x03, 0x00}
+	cdPerformance                = []byte{0x00, 0x00, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00}
 )
 
-// scsi answers one ATAPI packet command. dev is 0xA0 (floppy, no medium)
-// or 0xB0 (CD backed by the image).
+// scsi answers one ATAPI packet command for dev 0xA0 (floppy) or 0xB0 (CD).
 func (s *Server) scsi(dev, devFlags byte, cdb []byte, dma bool) error {
 	cd := dev == devCD
+	m, _, blocks := s.medium(dev)
+	present := m != nil
 	switch cdb[0] {
 	case 0x00: // TEST UNIT READY
-		if !cd {
+		if !present {
 			return s.endError(dev, 0x02, 0x3a, 0) // medium not present
 		}
 		return s.endGood(dev)
@@ -337,34 +420,53 @@ func (s *Server) scsi(dev, devFlags byte, cdb []byte, dma bool) error {
 		return s.read(dev, lba, n, dma)
 	case 0x28: // READ(10)
 		return s.read(dev, be32(cdb[2:]), uint32(be16(cdb[7:])), dma)
-	case 0x0a, 0x2a, 0x2e: // WRITE(6), WRITE(10), WRITE AND VERIFY
-		return s.endError(dev, 0x07, 0x27, 0) // write protected
+	case 0x0a: // WRITE(6)
+		n := uint32(cdb[4])
+		if n == 0 {
+			n = 256
+		}
+		return s.rejectWrite(dev, n)
+	case 0x2a, 0x2e: // WRITE(10), WRITE AND VERIFY(10)
+		return s.rejectWrite(dev, uint32(be16(cdb[7:])))
 	case 0x1a: // MODE SENSE(6)
-		if !cd {
+		if !present {
 			return s.endError(dev, 0x02, 0x3a, 0)
 		}
 		if cdb[2] == 0x3f && cdb[3] == 0 {
-			return s.reply(dev, []byte{0, 0x05, 0x80, 0}, int(cdb[4]), dma)
+			typ := byte(0x00) // floppy
+			if cd {
+				typ = 0x05
+			}
+			return s.reply(dev, []byte{0, typ, 0x80, 0}, int(cdb[4]), dma) // 0x80 = write protected
 		}
 		return s.endError(dev, 0x05, 0x24, 0)
 	case 0x1b: // START STOP UNIT (eject)
 		return s.endGood(dev)
 	case 0x1e: // PREVENT/ALLOW MEDIUM REMOVAL
-		if !cd {
+		if !present {
 			return s.endError(dev, 0x02, 0x3a, 0)
 		}
 		return s.endGood(dev)
 	case 0x23: // READ FORMAT CAPACITIES
-		if !cd {
+		if !present {
 			return s.endError(dev, 0x05, 0x24, 0)
 		}
-		return s.reply(dev, []byte{0, 0, 0, 8, 0x00, 0x00, 0x0b, 0x40, 0x02, 0x00, 0x02, 0x00}, be16(cdb[7:]), dma)
+		if cd { // as MeshCommander
+			return s.reply(dev, []byte{0, 0, 0, 8, 0x00, 0x00, 0x0b, 0x40, 0x02, 0x00, 0x02, 0x00}, be16(cdb[7:]), dma)
+		}
+		// One capacity descriptor: blocks, code 2 (formatted media), 512 byte sectors.
+		d := binary.BigEndian.AppendUint32([]byte{0, 0, 0, 8}, blocks)
+		return s.reply(dev, append(d, 0x02, 0x00, 0x02, 0x00), be16(cdb[7:]), dma)
 	case 0x25: // READ CAPACITY
-		if !cd {
+		if !present {
 			return s.endError(dev, 0x02, 0x3a, 0)
 		}
-		d := binary.BigEndian.AppendUint32(nil, s.blocks()-1)
-		return s.dataToHost(devFlags, true, append(d, 0, 0, 0x08, 0), dma) // 2048 byte blocks
+		bs := byte(0x02) // 512 byte sectors
+		if cd {
+			bs = 0x08 // 2048 byte blocks
+		}
+		d := binary.BigEndian.AppendUint32(nil, blocks-1)
+		return s.dataToHost(devFlags, true, append(d, 0, 0, bs, 0), dma)
 	case 0x43: // READ TOC
 		if !cd {
 			return s.endError(dev, 0x05, 0x20, 0)
@@ -403,29 +505,36 @@ func (s *Server) scsi(dev, devFlags byte, cdb []byte, dma bool) error {
 		if cdb[1]&0x01 == 0 { // only polled mode is supported
 			return s.endError(dev, 0x05, 0x24, 0)
 		}
-		present := byte(0)
-		if cd {
-			present = 0x02
+		ev := byte(0)
+		if present {
+			ev = 0x02
 		}
-		return s.reply(dev, []byte{0x00, present, 0x80, 0x00}, be16(cdb[7:]), dma)
+		return s.reply(dev, []byte{0x00, ev, 0x80, 0x00}, be16(cdb[7:]), dma)
 	case 0x51: // READ DISC INFORMATION
 		return s.endError(dev, 0x05, 0x20, 0)
 	case 0x5a: // MODE SENSE(10)
-		if !cd {
+		if !present {
 			return s.endError(dev, 0x02, 0x3a, 0)
 		}
 		var r []byte
-		switch cdb[2] & 0x3f {
-		case 0x01:
+		page := cdb[2] & 0x3f
+		switch {
+		case cd && page == 0x01:
 			r = modeSenseCDErrorRecovery
-		case 0x3f:
+		case cd && page == 0x3f:
 			r = modeSenseCD3F
-		case 0x1a:
+		case cd && page == 0x1a:
 			r = modeSenseCD1A
-		case 0x1d:
+		case cd && page == 0x1d:
 			r = modeSenseCD1D
-		case 0x2a:
+		case cd && page == 0x2a:
 			r = modeSenseCD2A
+		case page == 0x01:
+			r = pick(s.ls120(), modeSenseLS120ErrorRecovery, modeSenseFloppyErrorRecovery)
+		case page == 0x05:
+			r = pick(s.ls120(), modeSenseLS120Disk, modeSenseFloppyDisk)
+		case page == 0x3f:
+			r = pick(s.ls120(), modeSenseLS1203F, modeSenseFloppy3F)
 		}
 		if r == nil {
 			return s.endError(dev, 0x05, 0x24, 0)
@@ -437,22 +546,31 @@ func (s *Server) scsi(dev, devFlags byte, cdb []byte, dma bool) error {
 	return s.endError(dev, 0x05, 0x20, 0) // invalid command operation code
 }
 
-// read sends n 2048-byte blocks starting at lba in chunks of the AMT read buffer.
+func pick(c bool, a, b []byte) []byte {
+	if c {
+		return a
+	}
+	return b
+}
+
+// read sends n blocks (2048 bytes CD, 512 bytes floppy) starting at lba in
+// chunks of the AMT read buffer.
 func (s *Server) read(dev byte, lba, n uint32, dma bool) error {
-	if dev != devCD {
+	m, shift, blocks := s.medium(dev)
+	if m == nil {
 		return s.endError(dev, 0x02, 0x3a, 0)
 	}
-	if uint64(lba)+uint64(n) > uint64(s.blocks()) {
+	if uint64(lba)+uint64(n) > uint64(blocks) {
 		return s.endError(dev, 0x05, 0x21, 0) // LBA out of range
 	}
 	if n == 0 {
 		return s.endGood(dev)
 	}
-	off, left := int64(lba)<<11, int64(n)<<11
+	off, left := int64(lba)<<shift, int64(n)<<shift
 	buf := make([]byte, s.readBuf)
 	for left > 0 {
 		chunk := min(left, int64(s.readBuf))
-		if _, err := s.iso.ReadAt(buf[:chunk], off); err != nil {
+		if _, err := m.R.ReadAt(buf[:chunk], off); err != nil {
 			return fmt.Errorf("read image at %d: %w", off, err)
 		}
 		off, left = off+chunk, left-chunk

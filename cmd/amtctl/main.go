@@ -78,8 +78,10 @@ commands:
   sol activate      serial console via AMT (-H only); end with ~. at line
                     start, ~? for help. Host side: getty on ttyS4
   ider status       same as sol status (shared redirection service)
-  ider mount <image.iso> [graceful|now|reboot]
-                    serve a local ISO as CD/DVD drive to the host (-H only)
+  ider mount [cd=]<image.iso> [floppy=<image.img>] [graceful|now|reboot]
+                    serve a local ISO as CD/DVD and/or a disk image (512 byte
+                    sectors, read-only; > 1.44 MB as LS-120) as floppy drive
+                    to the host (-H only)
                     until Ctrl-C; boot from it with "bootdev ider cycle".
                     AMT 11+ presents it to the host as USB drive (USB-R)
   sol|ider enable|disable [-n]
