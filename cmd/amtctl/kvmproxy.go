@@ -124,9 +124,33 @@ func kvmProxy(o opts, args []string) error {
 		return err
 	}
 	logf("VNC proxy for AMT KVM %s (via %s) listening on %s", o.host, via, l.Addr())
+	// KVM wants the BIOS on screen: switch BIOS output on SOL off for the
+	// session (unless a SOL console runs alongside) and restore it after.
+	if !sol && via == "redir" {
+		if c, err := wsmanClient(o); err == nil {
+			if changed, err := setBIOSOnSOL(c, false); err != nil {
+				logf("BIOS output on SOL not switched off: %v", err)
+			} else if changed {
+				logf("BIOS output on SOL switched off for the KVM session")
+				defer func() {
+					if _, err := setBIOSOnSOL(c, true); err != nil {
+						logf("could not switch BIOS output on SOL back on: %v", err)
+					} else {
+						logf("BIOS output on SOL switched back on")
+					}
+				}()
+			}
+		}
+	}
 	p := vncproxy.New(cfg)
 	if vw == nil && cd == "" && floppy == "" && !sol {
-		return p.Serve(l)
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+		defer signal.Stop(sig)
+		go p.Serve(l)
+		<-sig
+		l.Close()
+		return nil
 	}
 	go p.Serve(l)
 	defer l.Close()
