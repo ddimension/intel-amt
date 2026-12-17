@@ -97,8 +97,9 @@ commands:
                     > 1.44 MB as LS-120) to the host until Ctrl-C (-H only).
                     When AMT attaches the drives: graceful (default) = at
                     once if the host does not use the IDE-R device,
-                    now = at once, reboot = at the next reboot.
-                    Boot from the CD with "bootdev ider". AMT 11+ presents
+                    now = at once, reboot = at the next reboot (needed to
+                    boot from it: AMT closes graceful/now sessions at every
+                    host reset). Boot with "bootdev ider". AMT 11+ presents
                     the drives as USB device (USB-R)
   sol|ider enable|disable [-n]
                     switch SOL or IDE-R/USB-R in the redirection service

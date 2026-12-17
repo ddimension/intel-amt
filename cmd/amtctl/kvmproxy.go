@@ -208,7 +208,13 @@ func kvmProxy(o opts, args []string) error {
 	}
 	if cd != "" || floppy != "" {
 		if iderStart == "" {
+			// Booting needs the drives across the reset: "on reboot" (as
+			// MeshCommander); graceful/now sessions are closed by AMT at
+			// every host reset.
 			iderStart = "graceful"
+			if boot {
+				iderStart = "reboot"
+			}
 		}
 		wg.Add(1)
 		go func() {
