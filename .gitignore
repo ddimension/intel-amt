@@ -5,3 +5,6 @@ build/
 
 # Zugangsdaten – niemals committen
 secret/
+
+# Projektnotizen mit internen Host-Details – nicht veröffentlichen
+CLAUDE.md
