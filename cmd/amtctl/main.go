@@ -29,6 +29,7 @@ type opts struct {
 	user         string
 	localAccount bool
 	host         string
+	tls          bool
 }
 
 const usage = `usage: amtctl [options] <command> [args]
@@ -42,8 +43,12 @@ options:
   -L          use the ME local OS account ($$OsAdmin) instead of -U
               (local only, read-only rights)
   -H <host>   talk to AMT over the network (WS-MAN, port 16992) like
-              ipmitool -H; needs -U. Local-only commands: fw status,
-              mac list, cira status, cert list
+              ipmitool -H; IPv4/IPv6 address or name; needs -U.
+              Local-only commands: fw status, mac list, cira status,
+              cert list
+  -T          use TLS (WS-MAN 16993, SOL/IDE-R 16995); automatic if
+              16992 is unreachable. AMT_TLS_SHA256=<fingerprint> pins
+              the certificate (-v shows it)
 
 commands:
   info              AMT overview (versions, state, network)
@@ -56,20 +61,45 @@ commands:
   lan set static [-n] [ip=A.B.C.D] [netmask=M] [gw=G] [dns1=D] [dns2=D]
                     configure the wired AMT port (needs -U admin); omitted
                     values keep their current setting; -n = dry run
+  lan set ipv6 off|auto|static [-n] [ip=ADDR] [gw=ADDR] [dns1=ADDR] [dns2=ADDR]
+               [iid=random|intel|<16 hex>]
+                    IPv6 on the wired port: auto = link-local/SLAAC/DHCPv6,
+                    static = additionally a manual address/router/DNS
   mac list          AMT MAC addresses and the host NIC behind them
   cira status       remote access (CIRA/MPS) connection state
   cert list         trusted root certificate hashes
   power status|on|off|cycle|reset|nmi [-f]
                     power control (local "off" needs -f)
   bootdev [status]  show next boot device and boot options
-  bootdev pxe|disk|cdrom|bios|none [sol] [cycle|reset|on]
+  bootdev pxe|disk|cdrom|ider|bios|none [sol] [cycle|reset|on]
                     one-time boot override.
                     Applies only to the next AMT-initiated power action
   sol status        SOL/IDE-R redirection state
   sol activate      serial console via AMT (-H only); end with ~. at line
                     start, ~? for help. Host side: getty on ttyS4
+  ider status       same as sol status (shared redirection service)
+  ider mount <image.iso> [graceful|now|reboot]
+                    serve a local ISO as CD/DVD drive to the host (-H only)
+                    until Ctrl-C; boot from it with "bootdev ider cycle"
   kvm status|check|enable|disable
                     check: test the VNC (RFB) password on port 5900 (-H)
+  hostname [status]   AMT host name/domain, FQDN mode, host OS FQDN (as LMS
+                    reports it), DHCP/DDNS name settings
+  hostname sync [FQDN] [-n]
+                    report the host FQDN to AMT like LMS (local, AMTHI)
+  hostname set [name=] [domain=] [shared=on|off] [osfqdn=]
+               [dhcp-hostname=on|off] [ddns=on|off] [-n]
+  kvm view [gvncviewer|remmina|vncviewer] [via=redir|5900]
+                    start the proxy on a free port and open a viewer
+                    (default: first found of gvncviewer, remmina,
+                    vncviewer); ends when the viewer is closed (-H)
+  kvm proxy [listen=ADDR:PORT] [via=redir|5900] [viewer[=NAME]]
+                    VNC proxy for standard clients (TigerVNC, gtk-vnc,
+                    Remmina): translates AMT's RFB dialect, follows
+                    resolution changes. Default listen 127.0.0.1:5910,
+                    via redir (AMT login, 16994/16995); via 5900 uses
+                    AMT_RFB_PASSWORD. Non-loopback listen needs
+                    AMT_PROXY_PASSWORD (-H)
   kvm set [port5900=on|off] [optin=on|off] [timeout=MIN] [screen=N] [rfbpass]
                     KVM redirection; rfbpass prompts (or AMT_RFB_PASSWORD),
                     8 chars with upper, lower, digit and special character
@@ -89,9 +119,16 @@ func main() {
 	fs.StringVar(&o.user, "U", "admin", "")
 	fs.BoolVar(&o.localAccount, "L", false, "")
 	fs.StringVar(&o.host, "H", "", "")
+	fs.BoolVar(&o.tls, "T", false, "")
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
+	}
+	// Accept IPv6 literals with or without brackets ([2001:db8::5] or 2001:db8::5).
+	o.host = strings.TrimSuffix(strings.TrimPrefix(o.host, "["), "]")
+	if err := resolveTLS(&o); err != nil {
+		fmt.Fprintf(os.Stderr, "amtctl: %v\n", err)
+		os.Exit(1)
 	}
 	if err := run(o, fs.Args()); err != nil {
 		var ue usageError
@@ -184,7 +221,7 @@ func run(o opts, args []string) error {
 			return usageError("lan print: expected wired, wireless or all")
 		}
 		// WS-MAN first: fetching the local account needs AMTHI itself.
-		ports, perr := readPortSettings(o)
+		ports, v6, perr, v6err := readLocalConfig(o)
 		return withAMTHI(o, func(c *amthi.Client) error {
 			var res []any
 			t := table()
@@ -192,7 +229,11 @@ func run(o opts, args []string) error {
 				s, err := c.LANSettings(w)
 				cfg := portFor(ports, w)
 				if o.json {
-					res = append(res, map[string]any{"amthi": lanJSON(s, err), "config": fieldsMap(cfg)})
+					e := map[string]any{"amthi": lanJSON(s, err), "config": fieldsMap(cfg)}
+					if !w {
+						e["ipv6"] = ipv6JSON(v6, v6err)
+					}
+					res = append(res, e)
 					continue
 				}
 				if i > 0 {
@@ -200,6 +241,9 @@ func run(o opts, args []string) error {
 				}
 				printLAN(t, s, err)
 				printPortConfig(t, cfg, perr)
+				if !w {
+					printIPv6(t, v6, v6err)
+				}
 			}
 			if o.json {
 				return printJSON(res)
@@ -232,10 +276,14 @@ func run(o opts, args []string) error {
 		return cmdPower(o, args[1:])
 	case args[0] == "bootdev":
 		return cmdBootdev(o, args[1:])
+	case args[0] == "ider":
+		return cmdIDER(o, args[1:])
 	case args[0] == "sol":
 		return cmdSOL(o, args[1:])
 	case args[0] == "kvm":
 		return cmdKVM(o, args[1:])
+	case args[0] == "hostname":
+		return cmdHostname(o, args[1:])
 	case args[0] == "wsman":
 		return cmdWsman(o, args[1:])
 	case cmd == "cira status":
@@ -298,6 +346,7 @@ type infoResult struct {
 	DNSSuffix         *string                   `json:"pki_dns_suffix,omitempty"`
 	RemoteAccess      *amthi.RemoteAccessStatus `json:"remote_access,omitempty"`
 	LAN               []any                     `json:"lan,omitempty"`
+	IPv6              any                       `json:"ipv6,omitempty"`
 	Errors            map[string]string         `json:"errors,omitempty"`
 }
 
@@ -314,6 +363,12 @@ func cmdInfo(o opts) error {
 		err error
 	}
 	var lans []lanRes
+	// IPv6 only via WS-MAN (local OS account); read before AMTHI is held open.
+	var v6 ipv6Info
+	v6err := errors.New("not read")
+	if _, err := os.Stat(o.device); err == nil {
+		_, v6, _, v6err = readLocalConfig(o)
+	}
 	m, err := mei.Open(o.device, mei.GUIDAMTHI)
 	if err != nil {
 		r.Errors["amthi"] = err.Error()
@@ -357,6 +412,7 @@ func cmdInfo(o opts) error {
 			lans = append(lans, lanRes{s, err})
 			r.LAN = append(r.LAN, lanJSON(s, err))
 		}
+		r.IPv6 = ipv6JSON(v6, v6err)
 	}
 
 	if o.json {
@@ -409,6 +465,9 @@ func cmdInfo(o opts) error {
 		}
 		row(t, label, lanSummary(l.s))
 		row(t, "", hostnet.Lookup(l.s.MAC).Summary())
+		if l.s.Interface == "wired" {
+			row(t, "IPv6 (wired)", ipv6Summary(v6, v6err))
+		}
 	}
 	return t.Flush()
 }

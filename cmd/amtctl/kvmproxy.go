@@ -1,0 +1,223 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"amtctl/internal/redir"
+	"amtctl/internal/vncproxy"
+)
+
+// kvmProxy serves the AMT KVM to standard VNC clients (TigerVNC, gtk-vnc,
+// Remmina, ...): it speaks AMT's RFB dialect upstream and plain RFB 3.8 with
+// any true-colour pixel format, Raw/ZRLE and (Extended)DesktopSize downstream.
+//
+//	kvm proxy [listen=ADDR] [via=redir|5900] [viewer[=NAME]]
+//	kvm view [NAME] [via=redir|5900]     (= proxy on a free port + viewer)
+//
+// via=redir (default): KVM redirection on 16994/16995 with the AMT login.
+// via=5900: AMT's VNC port with the RFB password (AMT_RFB_PASSWORD).
+// Clients connect without password on loopback; on other addresses
+// AMT_PROXY_PASSWORD (VNC password for clients) is required.
+func kvmProxy(o opts, args []string) error {
+	if o.host == "" {
+		return errors.New("kvm proxy needs -H <amt-ip>: AMT offers KVM only over the network")
+	}
+	listen, via, viewer, listenSet := "127.0.0.1:5910", "redir", "", false
+	for _, a := range args {
+		k, v, ok := strings.Cut(a, "=")
+		switch {
+		case ok && k == "listen":
+			listen, listenSet = v, true
+		case ok && k == "via" && (v == "redir" || v == "5900"):
+			via = v
+		case k == "viewer":
+			viewer = "auto"
+			if ok {
+				viewer = v
+			}
+		default:
+			return usageError("kvm proxy [listen=ADDR:PORT] [via=redir|5900] [viewer[=auto|gvncviewer|remmina|vncviewer]]")
+		}
+	}
+	var vw *viewerCmd
+	if viewer != "" {
+		var err error
+		if vw, err = findViewer(viewer); err != nil {
+			return err
+		}
+		if !listenSet {
+			if listen, err = freeVNCPort(); err != nil {
+				return err
+			}
+		}
+	}
+	clientPW := os.Getenv("AMT_PROXY_PASSWORD")
+	if hostPart, _, err := net.SplitHostPort(listen); err != nil {
+		return fmt.Errorf("listen=%s: %w", listen, err)
+	} else if ip := net.ParseIP(hostPart); (ip == nil || !ip.IsLoopback()) && clientPW == "" {
+		return fmt.Errorf("listen=%s is not loopback: set AMT_PROXY_PASSWORD (VNC password for clients)", listen)
+	}
+	if len(clientPW) > 8 {
+		fmt.Fprintln(os.Stderr, "note: VNC passwords are limited to 8 characters, AMT_PROXY_PASSWORD is truncated")
+	}
+
+	logf := func(f string, a ...any) {
+		fmt.Fprintf(os.Stderr, "%s %s\n", time.Now().Format("15:04:05"), fmt.Sprintf(f, a...))
+	}
+	var dbg func(string, ...any)
+	if o.verbose {
+		dbg = func(f string, a ...any) { logf("debug: "+f, a...) }
+	}
+	cfg := vncproxy.Config{ClientPassword: clientPW, Log: logf, Debug: dbg}
+	switch via {
+	case "redir":
+		c, err := wsmanClient(o) // only for user and password
+		if err != nil {
+			return err
+		}
+		user, pass := c.Username, c.Password
+		dial, _ := dialer(o, portRedir, portRedirTLS, 15*time.Second)
+		cfg.UpstreamNone = true
+		cfg.Dial = func() (io.Reader, io.Writer, io.Closer, error) {
+			return redir.DialKVM(dial, user, pass, 15*time.Second, dbg)
+		}
+	case "5900":
+		p, ok := os.LookupEnv("AMT_RFB_PASSWORD")
+		if !ok {
+			var err error
+			if p, err = readPassword("KVM/VNC (RFB) password: "); err != nil {
+				return err
+			}
+		}
+		addr := net.JoinHostPort(o.host, "5900")
+		cfg.UpstreamPassword = p
+		cfg.Dial = func() (io.Reader, io.Writer, io.Closer, error) {
+			c, err := net.DialTimeout("tcp", addr, 15*time.Second)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			return c, c, c, nil
+		}
+	}
+	l, err := net.Listen("tcp", listen)
+	if err != nil {
+		return err
+	}
+	logf("VNC proxy for AMT KVM %s (via %s) listening on %s", o.host, via, l.Addr())
+	p := vncproxy.New(cfg)
+	if vw == nil {
+		return p.Serve(l)
+	}
+	go p.Serve(l)
+	defer l.Close()
+	return runViewer(o, vw, l.Addr().(*net.TCPAddr), p, logf)
+}
+
+// viewerCmd builds the command line for a VNC viewer.
+type viewerCmd struct {
+	name string
+	path string
+	args func(host string, port int) []string
+}
+
+var viewers = []viewerCmd{
+	{name: "gvncviewer", args: func(h string, p int) []string { return []string{fmt.Sprintf("%s:%d", h, p-5900)} }},
+	{name: "remmina", args: func(h string, p int) []string { return []string{"-c", fmt.Sprintf("vnc://%s:%d", h, p)} }},
+	{name: "vncviewer", args: func(h string, p int) []string { return []string{fmt.Sprintf("%s::%d", h, p)} }}, // TigerVNC
+}
+
+func findViewer(want string) (*viewerCmd, error) {
+	if os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
+		return nil, errors.New("viewer: no graphical session (DISPLAY/WAYLAND_DISPLAY not set)")
+	}
+	var names []string
+	for _, v := range viewers {
+		names = append(names, v.name)
+		if want != "auto" && want != v.name && !(want == "tigervnc" && v.name == "vncviewer") {
+			continue
+		}
+		if p, err := exec.LookPath(v.name); err == nil {
+			v.path = p
+			return &v, nil
+		}
+		if want != "auto" {
+			return nil, fmt.Errorf("viewer %s not found in PATH", v.name)
+		}
+	}
+	if want == "auto" {
+		return nil, fmt.Errorf("no VNC viewer found (tried %s)", strings.Join(names, ", "))
+	}
+	return nil, fmt.Errorf("unknown viewer %q (auto, %s)", want, strings.Join(names, ", "))
+}
+
+// freeVNCPort picks a free loopback port in 5910..5999 (gvncviewer takes a
+// display number, i.e. a port from 5900 on).
+func freeVNCPort() (string, error) {
+	for port := 5910; port < 6000; port++ {
+		addr := fmt.Sprintf("127.0.0.1:%d", port)
+		if l, err := net.Listen("tcp", addr); err == nil {
+			l.Close()
+			return addr, nil
+		}
+	}
+	return "", errors.New("no free port in 127.0.0.1:5910-5999")
+}
+
+// runViewer starts the viewer and returns once it has exited and no VNC
+// client is connected any more (Remmina may hand the connection to an
+// already running instance and exit at once).
+func runViewer(o opts, vw *viewerCmd, addr *net.TCPAddr, p *vncproxy.Proxy, logf func(string, ...any)) error {
+	cmd := exec.Command(vw.path, vw.args(addr.IP.String(), addr.Port)...)
+	if o.verbose {
+		cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+	}
+	logf("starting %s", strings.Join(cmd.Args, " "))
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start %s: %w", vw.name, err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sig)
+
+	start, viewerDone := time.Now(), false
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-sig:
+			if !viewerDone {
+				cmd.Process.Signal(syscall.SIGTERM)
+			}
+			return nil
+		case err := <-exited:
+			viewerDone = true
+			if err != nil {
+				logf("%s exited: %v", vw.name, err)
+			}
+		case <-tick.C:
+		}
+		if !viewerDone {
+			continue
+		}
+		active, total := p.Clients()
+		switch {
+		case active > 0:
+		case total > 0:
+			logf("viewer closed, stopping proxy")
+			return nil
+		case time.Since(start) > 60*time.Second:
+			return fmt.Errorf("%s did not connect to the proxy", vw.name)
+		}
+	}
+}

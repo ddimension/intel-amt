@@ -121,6 +121,9 @@ func cmdRemoteInfo(o opts) error {
 				map[string]string{"true": "up", "false": "down"}[wsman.FieldValue(p, "LinkIsUp")]))
 		}
 	}
+	v6, v6err := readIPv6(c)
+	res["ipv6"] = ipv6JSON(v6, v6err)
+	row(t, "IPv6 (wired)", ipv6Summary(v6, v6err))
 	if sap, err := one(c, kvmSAP); err == nil {
 		st := wsman.FieldValue(sap, "EnabledState")
 		res["kvm"] = kvmStateNames[st]
@@ -164,7 +167,12 @@ func cmdRemoteLanPrint(o opts, which string) error {
 			continue
 		}
 		if o.json {
-			res = append(res, fieldsMap(p))
+			e := map[string]any{"config": fieldsMap(p)}
+			if !w {
+				v6, err := readIPv6(c)
+				e["ipv6"] = ipv6JSON(v6, err)
+			}
+			res = append(res, e)
 			continue
 		}
 		if n > 0 {
@@ -176,6 +184,10 @@ func cmdRemoteLanPrint(o opts, which string) error {
 		row(t, "IP Address", dash(wsman.FieldValue(p, "IPAddress")))
 		row(t, "MAC Address", strings.ReplaceAll(dash(wsman.FieldValue(p, "MACAddress")), "-", ":"))
 		printPortConfig(t, p, nil)
+		if !w {
+			v6, err := readIPv6(c)
+			printIPv6(t, v6, err)
+		}
 	}
 	if o.json {
 		return printJSON(res)

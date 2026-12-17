@@ -42,7 +42,8 @@ const (
 	keepaliveEvery = 2 * time.Second
 )
 
-var startStatus = map[byte]string{1: "not allowed", 2: "busy (another redirection session is active)", 3: "unsupported (SOL disabled?)", 0xFF: "error"}
+var startStatus = map[byte]string{1: "not allowed", 2: "busy (another redirection session is active)",
+	3: "unsupported (feature disabled in AMT?)", 5: "user consent required", 0xFF: "error"}
 
 // Session is an established SOL session.
 type Session struct {
@@ -279,20 +280,24 @@ func (s *Session) authenticate(user, pass string) error {
 		return err
 	}
 	if m[1] != 0 {
-		return fmt.Errorf("SOL authentication failed (status %d)", m[1])
+		return fmt.Errorf("authentication failed (status %d)", m[1])
 	}
 	return nil
 }
 
-// DialSOL connects to addr (host:16994), authenticates and starts SOL.
-func DialSOL(addr, user, pass string, timeout time.Duration, debug func(string, ...any)) (*Session, error) {
-	c, err := net.DialTimeout("tcp", addr, timeout)
+// DialSOL connects (host:16994, or TLS 16995), authenticates and starts SOL.
+func DialSOL(dial func() (net.Conn, error), user, pass string, timeout time.Duration, debug func(string, ...any)) (*Session, error) {
+	c, err := dial()
 	if err != nil {
 		return nil, err
 	}
 	s := &Session{conn: c, r: bufio.NewReader(c), debug: debug, seq: 1, done: make(chan struct{})}
 	_ = c.SetDeadline(time.Now().Add(timeout))
-	if err := s.handshake(user, pass); err != nil {
+	if err := s.start("SOL ", user, pass); err != nil {
+		c.Close()
+		return nil, err
+	}
+	if err := s.startSOL(); err != nil {
 		c.Close()
 		return nil, err
 	}
@@ -301,8 +306,62 @@ func DialSOL(addr, user, pass string, timeout time.Duration, debug func(string, 
 	return s, nil
 }
 
-func (s *Session) handshake(user, pass string) error {
-	if err := s.send([]byte{msgStartSession, 0, 0, 0, 'S', 'O', 'L', ' '}); err != nil {
+// DialIDER connects (host:16994, or TLS 16995) and authenticates an IDE-R
+// session. The returned reader/writer carry the raw IDE-R protocol.
+func DialIDER(dial func() (net.Conn, error), user, pass string, timeout time.Duration, debug func(string, ...any)) (io.Reader, io.Writer, io.Closer, error) {
+	c, err := dial()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	s := &Session{conn: c, r: bufio.NewReader(c), debug: debug, done: make(chan struct{})}
+	_ = c.SetDeadline(time.Now().Add(timeout))
+	if err := s.start("IDER", user, pass); err != nil {
+		c.Close()
+		return nil, nil, nil, err
+	}
+	_ = c.SetDeadline(time.Time{})
+	return s.r, c, c, nil
+}
+
+// DialKVM connects (host:16994, or TLS 16995), authenticates a KVM
+// redirection session and returns the raw RFB stream behind it (RFB
+// security "None", the redirection login already authenticated).
+func DialKVM(dial func() (net.Conn, error), user, pass string, timeout time.Duration, debug func(string, ...any)) (io.Reader, io.Writer, io.Closer, error) {
+	c, err := dial()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	s := &Session{conn: c, r: bufio.NewReader(c), debug: debug, done: make(chan struct{})}
+	_ = c.SetDeadline(time.Now().Add(timeout))
+	if err := s.start("KVMR", user, pass); err != nil {
+		c.Close()
+		return nil, nil, nil, err
+	}
+	// Switch to KVM data: 0x40 (8 bytes) -> 0x41 (8 bytes), then RFB.
+	if err := s.send([]byte{0x40, 0, 0, 0, 0, 0, 0, 0}); err != nil {
+		c.Close()
+		return nil, nil, nil, err
+	}
+	m, err := s.read(8)
+	if err != nil {
+		c.Close()
+		return nil, nil, nil, fmt.Errorf("start KVM data: %w", err)
+	}
+	if m[0] != 0x41 {
+		c.Close()
+		return nil, nil, nil, fmt.Errorf("start KVM data: unexpected reply 0x%02x", m[0])
+	}
+	_ = c.SetDeadline(time.Time{})
+	return s.r, c, c, nil
+}
+
+// start sends StartRedirectionSession for the 4 character protocol tag and authenticates.
+func (s *Session) start(tag, user, pass string) error {
+	flag := byte(0)
+	if tag == "KVMR" {
+		flag = 1 // as MeshCommander
+	}
+	if err := s.send(append([]byte{msgStartSession, flag, 0, 0}, tag...)); err != nil {
 		return err
 	}
 	m, err := s.expect(msgStartSessionReply)
@@ -312,9 +371,10 @@ func (s *Session) handshake(user, pass string) error {
 	if m[1] != 0 {
 		return fmt.Errorf("start redirection session: %s (status %d)", startStatus[m[1]], m[1])
 	}
-	if err := s.authenticate(user, pass); err != nil {
-		return err
-	}
+	return s.authenticate(user, pass)
+}
+
+func (s *Session) startSOL() error {
 	// SOL settings: MaxTxBuffer, TxTimeout, TxOverflowTimeout, RxTimeout,
 	// RxFlushTimeout, Heartbeat (as MeshCommander), 4 reserved bytes.
 	var st []byte
@@ -325,7 +385,7 @@ func (s *Session) handshake(user, pass string) error {
 	if err := s.sendSeq(msgStartSOL, st); err != nil {
 		return err
 	}
-	m, err = s.expect(msgStartSOLReply)
+	m, err := s.expect(msgStartSOLReply)
 	if err != nil {
 		return fmt.Errorf("start SOL: %w", err)
 	}

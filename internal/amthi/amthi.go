@@ -399,3 +399,18 @@ func (c *Client) LocalSystemAccount() (user, pass string, err error) {
 	pass = cstr(r.take(33))
 	return user, pass, r.err
 }
+
+const cmdSetHostFQDN = 0x0400005B
+
+// SetHostFQDN reports the host OS FQDN to AMT (AMT_GeneralSettings.HostOSFQDN),
+// as Intel's LMS does periodically. The string is an AMT_ANSI_STRING with a
+// terminating NUL counted in the length (as LMS serialises it).
+func (c *Client) SetHostFQDN(fqdn string) error {
+	if len(fqdn) == 0 || len(fqdn) > 255 {
+		return fmt.Errorf("host FQDN must be 1..255 characters")
+	}
+	p := binary.LittleEndian.AppendUint16(nil, uint16(len(fqdn)+1))
+	p = append(append(p, fqdn...), 0)
+	_, err := c.call(cmdSetHostFQDN, p)
+	return err
+}

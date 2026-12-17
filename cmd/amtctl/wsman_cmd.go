@@ -5,7 +5,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"net"
 	"os"
 	"strings"
 	"time"
@@ -76,8 +75,8 @@ func readPassword(prompt string) (string, error) {
 func wsmanClient(o opts) (*wsman.Client, error) {
 	c := &wsman.Client{T: lmeTransport(o), Host: "127.0.0.1:16992", Username: o.user, Debug: debugf(o)}
 	if o.host != "" {
-		addr := net.JoinHostPort(o.host, "16992")
-		c.T, c.Host = wsman.TCPTransport(addr, 30*time.Second), addr
+		dial, addr := dialer(o, portWSMAN, portWSMANTLS, 30*time.Second)
+		c.T, c.Host = wsman.TCPTransport(dial, 30*time.Second), addr
 		if o.localAccount {
 			return nil, errors.New("-L works only locally, not with -H")
 		}

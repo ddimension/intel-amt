@@ -68,7 +68,8 @@ func solActivate(o opts) error {
 	if o.verbose {
 		dbg = func(f string, a ...any) { fmt.Fprintf(os.Stderr, "debug: "+f+"\r\n", a...) }
 	}
-	s, err := redir.DialSOL(net.JoinHostPort(o.host, "16994"), c.Username, c.Password, 15*time.Second, dbg)
+	dial, _ := dialer(o, portRedir, portRedirTLS, 15*time.Second)
+	s, err := redir.DialSOL(dial, c.Username, c.Password, 15*time.Second, dbg)
 	if err != nil {
 		return fmt.Errorf("SOL %s: %w", o.host, err)
 	}

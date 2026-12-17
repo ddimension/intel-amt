@@ -12,16 +12,18 @@ import (
 
 const portClass = "AMT_EthernetPortSettings"
 
-// readPortSettings reads all AMT_EthernetPortSettings instances using the
-// local OS account (read-only access is enough).
-func readPortSettings(o opts) ([][]wsman.Field, error) {
+// readLocalConfig reads the AMT_EthernetPortSettings instances and the wired
+// IPv6 settings with the local OS account (read-only access is enough).
+func readLocalConfig(o opts) (ports [][]wsman.Field, v6 ipv6Info, perr, v6err error) {
 	ro := o
 	ro.localAccount = true
 	c, err := wsmanClient(ro)
 	if err != nil {
-		return nil, err
+		return nil, v6, err, err
 	}
-	return enumFields(c, portClass)
+	ports, perr = enumFields(c, portClass)
+	v6, v6err = readIPv6(c)
+	return ports, v6, perr, v6err
 }
 
 func enumFields(c *wsman.Client, class string) ([][]wsman.Field, error) {
@@ -139,8 +141,11 @@ func printPortConfig(w io.Writer, fs []wsman.Field, err error) {
 // ---- lan set ----
 
 func cmdLanSet(o opts, args []string) error {
+	if len(args) > 0 && args[0] == "ipv6" {
+		return cmdLanSetIPv6(o, args[1:])
+	}
 	if len(args) == 0 || (args[0] != "dhcp" && args[0] != "static") {
-		return usageError("lan set dhcp|static [-n] [ip=..] [netmask=..] [gw=..] [dns1=..] [dns2=..]")
+		return usageError("lan set dhcp|static|ipv6 [-n] [ip=..] [netmask=..] [gw=..] [dns1=..] [dns2=..]")
 	}
 	mode := args[0]
 	dry := false

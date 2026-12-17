@@ -61,9 +61,23 @@ func validRFBPassword(p string) error {
 }
 
 func cmdKVM(o opts, args []string) error {
-	usage := usageError("kvm status | kvm check | kvm enable | kvm disable | kvm set [port5900=on|off] [optin=on|off] [timeout=MIN] [screen=N] [rfbpass]")
+	usage := usageError("kvm status | kvm check | kvm view [gvncviewer|remmina|vncviewer] | kvm proxy [listen=ADDR:PORT] [via=redir|5900] [viewer[=NAME]] | kvm enable | kvm disable | kvm set [port5900=on|off] [optin=on|off] [timeout=MIN] [screen=N] [rfbpass]")
 	if len(args) == 0 {
 		return usage
+	}
+	if args[0] == "proxy" {
+		return kvmProxy(o, args[1:])
+	}
+	if args[0] == "view" { // kvm view [NAME] [via=...] = proxy + viewer
+		rest := []string{"viewer"}
+		for _, a := range args[1:] {
+			if strings.Contains(a, "=") {
+				rest = append(rest, a)
+			} else {
+				rest[0] = "viewer=" + a
+			}
+		}
+		return kvmProxy(o, rest)
 	}
 	if args[0] == "check" {
 		var err error

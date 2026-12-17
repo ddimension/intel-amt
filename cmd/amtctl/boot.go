@@ -158,7 +158,7 @@ func setBootConfigRole(c *wsman.Client) error {
 // cmdBootdev sets a one-time boot override that AMT applies on the next
 // AMT-initiated power on / cycle / reset. Optionally triggers that action.
 func cmdBootdev(o opts, args []string) error {
-	usage := usageError("bootdev [status] | bootdev pxe|disk|cdrom|bios|none [sol] [cycle|reset|on]")
+	usage := usageError("bootdev [status] | bootdev pxe|disk|cdrom|ider|bios|none [sol] [cycle|reset|on]")
 	c, err := wsmanClient(o)
 	if err != nil {
 		return err
@@ -171,12 +171,14 @@ func cmdBootdev(o opts, args []string) error {
 		return bootStatus(o, c, cur)
 	}
 	target := args[0]
-	source, bios := "", false
+	source, bios, ider := "", false, false
 	switch target {
 	case "pxe", "disk", "cdrom":
 		source = bootSources[target]
 	case "bios":
 		bios = true
+	case "ider":
+		ider = true
 	case "none":
 	default:
 		return usage
@@ -194,7 +196,7 @@ func cmdBootdev(o opts, args []string) error {
 	}
 	set := map[string]string{
 		"BIOSSetup": fmt.Sprint(bios), "BIOSPause": "false", "UseSOL": fmt.Sprint(sol),
-		"UseIDER": "false", "IDERBootDevice": "0", "UseSafeMode": "false", "ReflashBIOS": "false",
+		"UseIDER": fmt.Sprint(ider), "IDERBootDevice": map[bool]string{false: "0", true: "1"}[ider], "UseSafeMode": "false", "ReflashBIOS": "false",
 		"LockKeyboard": "false", "UserPasswordBypass": "false", "ConfigurationDataReset": "false",
 	}
 	// Read-only/status fields are not sent back.

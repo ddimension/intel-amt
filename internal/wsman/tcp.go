@@ -2,15 +2,20 @@ package wsman
 
 import (
 	"errors"
+	"io"
 	"net"
 	"time"
 )
 
-// TCPTransport speaks HTTP to AMT over the network (e.g. host:16992).
-// Each exchange uses a fresh connection (requests send Connection: close).
-func TCPTransport(addr string, timeout time.Duration) Transport {
+// Dialer opens a connection to AMT (plain TCP or TLS).
+type Dialer func() (net.Conn, error)
+
+// TCPTransport speaks HTTP to AMT over the network (e.g. host:16992 or a
+// TLS dialer for host:16993). Each exchange uses a fresh connection
+// (requests send Connection: close).
+func TCPTransport(dial Dialer, timeout time.Duration) Transport {
 	return func(req []byte, complete func([]byte) bool) ([]byte, error) {
-		conn, err := net.DialTimeout("tcp", addr, timeout)
+		conn, err := dial()
 		if err != nil {
 			return nil, err
 		}
@@ -28,10 +33,7 @@ func TCPTransport(addr string, timeout time.Duration) Transport {
 				return out, nil
 			}
 			if err != nil {
-				if len(out) > 0 && errors.Is(err, net.ErrClosed) {
-					return out, nil
-				}
-				if len(out) > 0 && err.Error() == "EOF" {
+				if len(out) > 0 && (errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF)) {
 					return out, nil
 				}
 				return out, err
