@@ -136,7 +136,8 @@ commands:
                     is cleared at the end. power: offer XVP power control to
                     the viewer (gvncviewer "Power" menu, noVNC): Shutdown =
                     hard power off, Reboot = power cycle, Reset = hard reset
-                    (no OS shutdown). Without sol, "BIOS output on SOL"
+                    (no OS shutdown); XVP has no power-on: Reboot/Reset on
+                    a host that is off powers it on. Without sol, "BIOS output on SOL"
                     is switched off for the session (BIOS on screen) and
                     restored afterwards. AMT reconnects are immediate
   kvm proxy [listen=ADDR:PORT] [via=redir|5900] [viewer[=NAME]] [cd=…] [floppy=…] [sol]

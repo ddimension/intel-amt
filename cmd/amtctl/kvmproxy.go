@@ -134,6 +134,14 @@ func kvmProxy(o opts, args []string) error {
 			if err != nil {
 				return err
 			}
+			// XVP has no "power on": Reboot/Reset on a host that is off
+			// switch it on instead.
+			if op != "shutdown" {
+				if st, err := powerState(c); err == nil && st != "2" {
+					logf("host is off (power state %s): powering on", st)
+					return requestPower(c, 2)
+				}
+			}
 			return requestPower(c, map[string]int{"shutdown": 8, "reboot": 5, "reset": 10}[op])
 		}
 	}
