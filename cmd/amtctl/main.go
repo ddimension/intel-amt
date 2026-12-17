@@ -61,9 +61,13 @@ commands:
   cert list         trusted root certificate hashes
   power status|on|off|cycle|reset|nmi [-f]
                     power control (local "off" needs -f)
-  bootdev [pxe|disk|cdrom|bios|none] [sol] [cycle|reset|on]
-                    one-time boot override; without args show settings.
+  bootdev [status]  show next boot device and boot options
+  bootdev pxe|disk|cdrom|bios|none [sol] [cycle|reset|on]
+                    one-time boot override.
                     Applies only to the next AMT-initiated power action
+  sol status        SOL/IDE-R redirection state
+  sol activate      serial console via AMT (-H only); end with ~. at line
+                    start, ~? for help. Host side: getty on ttyS4
   kvm status|check|enable|disable
                     check: test the VNC (RFB) password on port 5900 (-H)
   kvm set [port5900=on|off] [optin=on|off] [timeout=MIN] [screen=N] [rfbpass]
@@ -228,6 +232,8 @@ func run(o opts, args []string) error {
 		return cmdPower(o, args[1:])
 	case args[0] == "bootdev":
 		return cmdBootdev(o, args[1:])
+	case args[0] == "sol":
+		return cmdSOL(o, args[1:])
 	case args[0] == "kvm":
 		return cmdKVM(o, args[1:])
 	case args[0] == "wsman":

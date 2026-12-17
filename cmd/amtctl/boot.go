@@ -32,6 +32,89 @@ func readBootSettings(c *wsman.Client) ([]wsman.Field, error) {
 	return insts[0], nil
 }
 
+var isNextNames = map[string]string{"0": "unknown", "1": "yes (persistent)", "2": "no", "3": "yes (next boot only)"}
+
+var iderDeviceNames = map[string]string{"0": "floppy", "1": "CD/DVD"}
+
+// sourceName maps a CIM_BootSourceSetting InstanceID to the bootdev keyword.
+func sourceName(id string) string {
+	for k, v := range bootSources {
+		if v == id {
+			return k
+		}
+	}
+	return id
+}
+
+// hasValue reports whether any field named prefix* carries value v.
+func hasValue(f []wsman.Field, prefix, v string) bool {
+	for _, x := range f {
+		if strings.HasPrefix(x.Name, prefix) && x.Value == v {
+			return true
+		}
+	}
+	return false
+}
+
+// bootOverride returns the boot source AMT forces on the next boot ("" = none)
+// and the IsNext state of the AMT boot configuration.
+func bootOverride(c *wsman.Client) (source, isNext string, err error) {
+	ocs, err := enumFields(c, "CIM_OrderedComponent")
+	if err != nil {
+		return "", "", err
+	}
+	for _, oc := range ocs {
+		if wsman.FieldValue(oc, "AssignedSequence") == "1" && hasValue(oc, "GroupComponent.", bootConfigID) {
+			source = wsman.FieldValue(oc, "PartComponent.ReferenceParameters.SelectorSet.Selector")
+		}
+	}
+	esds, err := enumFields(c, "CIM_ElementSettingData")
+	if err != nil {
+		return source, "", err
+	}
+	for _, e := range esds {
+		if hasValue(e, "SettingData.", bootConfigID) {
+			isNext = wsman.FieldValue(e, "IsNext")
+		}
+	}
+	return source, isNext, nil
+}
+
+func bootStatus(o opts, c *wsman.Client, cur []wsman.Field) error {
+	source, isNext, err := bootOverride(c)
+	if err != nil {
+		return err
+	}
+	v := func(k string) string { return wsman.FieldValue(cur, k) }
+	next := "none (BIOS boot order)"
+	switch {
+	case source != "":
+		next = sourceName(source)
+	case v("UseIDER") == "true":
+		next = "IDE-R " + dash(iderDeviceNames[v("IDERBootDevice")])
+	case v("BIOSSetup") == "true":
+		next = "bios (setup)"
+	case v("BIOSPause") == "true":
+		next = "bios pause"
+	}
+	applied := isNext == "1" || isNext == "3"
+	if o.json {
+		return printJSON(map[string]any{"next_boot": next, "source": source, "is_next": isNext,
+			"is_next_name": isNextNames[isNext], "applies": applied, "settings": fieldsMap(cur)})
+	}
+	t := table()
+	row(t, "Next Boot Device", next)
+	row(t, "AMT Boot Config Active", fmt.Sprintf("%s (IsNext %s)", dash(isNextNames[isNext]), dash(isNext)))
+	if !applied && next != "none (BIOS boot order)" {
+		row(t, "Note", "override is set but AMT boot config is not active for the next boot")
+	}
+	row(t, "BIOS Output on SOL", dash(v("UseSOL")))
+	t.Flush()
+	fmt.Println()
+	printBootSettings(cur)
+	return nil
+}
+
 func printBootSettings(f []wsman.Field) {
 	t := table()
 	for _, k := range []string{"BIOSSetup", "BIOSPause", "UseSOL", "UseIDER", "IDERBootDevice", "LockKeyboard",
@@ -75,7 +158,7 @@ func setBootConfigRole(c *wsman.Client) error {
 // cmdBootdev sets a one-time boot override that AMT applies on the next
 // AMT-initiated power on / cycle / reset. Optionally triggers that action.
 func cmdBootdev(o opts, args []string) error {
-	usage := usageError("bootdev [pxe|disk|cdrom|bios|none] [sol] [cycle|reset|on]")
+	usage := usageError("bootdev [status] | bootdev pxe|disk|cdrom|bios|none [sol] [cycle|reset|on]")
 	c, err := wsmanClient(o)
 	if err != nil {
 		return err
@@ -84,12 +167,8 @@ func cmdBootdev(o opts, args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(args) == 0 {
-		if o.json {
-			return printJSON(fieldsMap(cur))
-		}
-		printBootSettings(cur)
-		return nil
+	if len(args) == 0 || args[0] == "status" {
+		return bootStatus(o, c, cur)
 	}
 	target := args[0]
 	source, bios := "", false
