@@ -158,7 +158,7 @@ func setBootConfigRole(c *wsman.Client) error {
 // cmdBootdev sets a one-time boot override that AMT applies on the next
 // AMT-initiated power on / cycle / reset. Optionally triggers that action.
 func cmdBootdev(o opts, args []string) error {
-	usage := usageError("bootdev [status] | bootdev pxe|disk|cdrom|ider|bios|none [sol] [cycle|reset|on] | bootdev https <url> [timeout=SEC] [cycle|reset|on] [-n]")
+	usage := usageError("bootdev [status] | bootdev pxe|disk|cdrom|ider|ider-floppy|bios|none [sol] [cycle|reset|on] | bootdev https <url> [timeout=SEC] [cycle|reset|on] [-n]")
 	c, err := wsmanClient(o)
 	if err != nil {
 		return err
@@ -174,7 +174,7 @@ func cmdBootdev(o opts, args []string) error {
 		return bootHTTPS(o, c, cur, args[1:])
 	}
 	target := args[0]
-	source, bios, ider := "", false, false
+	source, bios, ider, iderDev := "", false, false, "1" // 1 = CD, 0 = floppy
 	switch target {
 	case "pxe", "disk", "cdrom":
 		source = bootSources[target]
@@ -182,6 +182,8 @@ func cmdBootdev(o opts, args []string) error {
 		bios = true
 	case "ider":
 		ider = true
+	case "ider-floppy":
+		ider, iderDev = true, "0"
 	case "none":
 	default:
 		return usage
@@ -199,7 +201,7 @@ func cmdBootdev(o opts, args []string) error {
 	}
 	set := map[string]string{
 		"BIOSSetup": fmt.Sprint(bios), "BIOSPause": "false", "UseSOL": fmt.Sprint(sol),
-		"UseIDER": fmt.Sprint(ider), "IDERBootDevice": map[bool]string{false: "0", true: "1"}[ider], "UseSafeMode": "false", "ReflashBIOS": "false",
+		"UseIDER": fmt.Sprint(ider), "IDERBootDevice": map[bool]string{false: "0", true: iderDev}[ider], "UseSafeMode": "false", "ReflashBIOS": "false",
 		"LockKeyboard": "false", "UserPasswordBypass": "false", "ConfigurationDataReset": "false",
 	}
 	// Read-only/status fields are not sent back.

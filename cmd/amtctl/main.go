@@ -71,10 +71,11 @@ commands:
   power status|on|off|cycle|reset|nmi [-f]
                     power control (local "off" needs -f)
   bootdev [status]  show next boot device and boot options
-  bootdev pxe|disk|cdrom|ider|bios|none [sol] [cycle|reset|on]
+  bootdev pxe|disk|cdrom|ider|ider-floppy|bios|none [sol] [cycle|reset|on]
                     one-time boot override for the NEXT boot only; afterwards
                     the BIOS boot order applies again. ider = boot from the
-                    CD of a running "ider mount"/"kvm view cd=", bios = enter
+                    CD (ider-floppy: floppy/LS-120) of a running "ider mount"
+                    or "kvm view cd=/floppy=", bios = enter
                     BIOS setup, none = clear. sol: BIOS output on SOL for
                     that boot. cycle|reset|on: power action right away (hard,
                     no OS shutdown); without it, reboot the host yourself
@@ -126,8 +127,8 @@ commands:
                     vncviewer); ends when the viewer is closed (-H).
                     cd=/floppy=: IDE-R in the same call (see ider mount);
                     sol: SOL console in this terminal (see sol activate),
-                    ~. ends everything. boot: once the CD is attached, set
-                    "bootdev ider" (next boot only); =wait: then wait until
+                    ~. ends everything. boot: once the drives are attached, set
+                    "bootdev ider" (ider-floppy without cd=; next boot only); =wait: then wait until
                     the host is shut down (e.g. poweroff in the SOL console)
                     and power it on via AMT (AMT applies the override only to
                     starts it initiates); =cycle|reset|on: that power action

@@ -169,12 +169,15 @@ func kvmProxy(o opts, args []string) error {
 	defer func() { close(stop); wg.Wait() }()
 	var onAttached func(first bool)
 	if boot {
-		if cd == "" {
-			return errors.New("boot needs cd=ISO")
+		if cd == "" && floppy == "" {
+			return errors.New("boot needs cd= or floppy=")
 		}
 		// One-time boot from the IDE-R CD once AMT has attached it; a
 		// still pending override is cleared when the call ends.
 		args := []string{"ider"}
+		if cd == "" {
+			args[0] = "ider-floppy" // boot the floppy/LS-120 drive
+		}
 		if sol && solBIOS {
 			args = append(args, "sol") // keep BIOS output on SOL
 		}
