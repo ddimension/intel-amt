@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -32,9 +33,19 @@ func kvmProxy(o opts, args []string) error {
 		return errors.New("kvm proxy needs -H <amt-ip>: AMT offers KVM only over the network")
 	}
 	listen, via, viewer, listenSet := "127.0.0.1:5910", "redir", "", false
+	var cd, floppy, iderStart string
+	var floppyRW, sol bool
 	for _, a := range args {
 		k, v, ok := strings.Cut(a, "=")
 		switch {
+		case ok && k == "cd" && v != "":
+			cd = v
+		case ok && (k == "floppy" || k == "floppy-rw") && v != "":
+			floppy, floppyRW = v, k == "floppy-rw"
+		case ok && k == "ider" && iderStartModes[v] != 0:
+			iderStart = v
+		case !ok && k == "sol":
+			sol = true
 		case ok && k == "listen":
 			listen, listenSet = v, true
 		case ok && k == "via" && (v == "redir" || v == "5900"):
@@ -45,7 +56,7 @@ func kvmProxy(o opts, args []string) error {
 				viewer = v
 			}
 		default:
-			return usageError("kvm proxy [listen=ADDR:PORT] [via=redir|5900] [viewer[=auto|gvncviewer|remmina|vncviewer]]")
+			return usageError("kvm proxy [listen=ADDR:PORT] [via=redir|5900] [viewer[=auto|gvncviewer|remmina|vncviewer]] [cd=ISO] [floppy=|floppy-rw=IMG] [ider=graceful|now|reboot] [sol]")
 		}
 	}
 	var vw *viewerCmd
@@ -114,12 +125,49 @@ func kvmProxy(o opts, args []string) error {
 	}
 	logf("VNC proxy for AMT KVM %s (via %s) listening on %s", o.host, via, l.Addr())
 	p := vncproxy.New(cfg)
-	if vw == nil {
+	if vw == nil && cd == "" && floppy == "" && !sol {
 		return p.Serve(l)
 	}
 	go p.Serve(l)
 	defer l.Close()
-	return runViewer(o, vw, l.Addr().(*net.TCPAddr), p, logf)
+
+	// Side sessions in the same call: IDE-R in the background, SOL on the
+	// terminal. stop ends them; quit reports that the session in the
+	// foreground (SOL or viewer) is over.
+	stop, quit := make(chan struct{}), make(chan struct{})
+	var wg sync.WaitGroup
+	defer func() { close(stop); wg.Wait() }()
+	if cd != "" || floppy != "" {
+		if iderStart == "" {
+			iderStart = "graceful"
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := iderMount(o, cd, floppy, floppyRW, iderStart, iderStartModes[iderStart], stop, sol); err != nil {
+				fmt.Fprintf(os.Stderr, "amtctl: %v\r\n", err)
+			}
+		}()
+	}
+	if sol {
+		go func() {
+			if err := solActivate(o, stop); err != nil {
+				fmt.Fprintf(os.Stderr, "amtctl: %v\r\n", err)
+			}
+			close(quit)
+		}()
+	}
+	if vw != nil {
+		return runViewer(o, vw, l.Addr().(*net.TCPAddr), p, logf, quit)
+	}
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sig)
+	select {
+	case <-sig:
+	case <-quit:
+	}
+	return nil
 }
 
 // viewerCmd builds the command line for a VNC viewer.
@@ -175,7 +223,7 @@ func freeVNCPort() (string, error) {
 // runViewer starts the viewer and returns once it has exited and no VNC
 // client is connected any more (Remmina may hand the connection to an
 // already running instance and exit at once).
-func runViewer(o opts, vw *viewerCmd, addr *net.TCPAddr, p *vncproxy.Proxy, logf func(string, ...any)) error {
+func runViewer(o opts, vw *viewerCmd, addr *net.TCPAddr, p *vncproxy.Proxy, logf func(string, ...any), quit <-chan struct{}) error {
 	cmd := exec.Command(vw.path, vw.args(addr.IP.String(), addr.Port)...)
 	if o.verbose {
 		cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
@@ -196,6 +244,11 @@ func runViewer(o opts, vw *viewerCmd, addr *net.TCPAddr, p *vncproxy.Proxy, logf
 	for {
 		select {
 		case <-sig:
+			if !viewerDone {
+				cmd.Process.Signal(syscall.SIGTERM)
+			}
+			return nil
+		case <-quit: // SOL ended with ~.
 			if !viewerDone {
 				cmd.Process.Signal(syscall.SIGTERM)
 			}

@@ -57,12 +57,13 @@ func cmdSOL(o opts, args []string) error {
 		row(t, "Host serial port", "AMT SOL UART (PCI 00:16.3), on Linux usually ttyS4")
 		return t.Flush()
 	case "activate":
-		return solActivate(o)
+		return solActivate(o, nil)
 	}
 	return usage
 }
 
-func solActivate(o opts) error {
+// solActivate runs an interactive SOL session; it also ends when stop is closed.
+func solActivate(o opts, stop <-chan struct{}) error {
 	if o.host == "" {
 		return errors.New("sol activate needs -H <amt-ip>: AMT offers SOL only over the network (locally use the host's serial port, e.g. /dev/ttyS4)")
 	}
@@ -131,6 +132,9 @@ func solActivate(o opts) error {
 	}()
 
 	select {
+	case <-stop:
+		fmt.Fprint(os.Stderr, "\r\n[SOL session ended]\r\n")
+		return nil
 	case err := <-remoteDone:
 		if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
 			fmt.Fprint(os.Stderr, "\r\n[SOL session closed by AMT]\r\n")

@@ -46,12 +46,14 @@ func cmdIDER(o opts, args []string) error {
 		if cd == "" && floppy == "" {
 			return usage
 		}
-		return iderMount(o, cd, floppy, floppyRW, mode, iderStartModes[mode])
+		return iderMount(o, cd, floppy, floppyRW, mode, iderStartModes[mode], nil, false)
 	}
 	return usage
 }
 
-func iderMount(o opts, cdPath, floppyPath string, floppyRW bool, mode string, start int) error {
+// iderMount serves the images until Ctrl-C, the end of the session or stop
+// is closed. quiet suppresses the transfer progress lines.
+func iderMount(o opts, cdPath, floppyPath string, floppyRW bool, mode string, start int, stop <-chan struct{}, quiet bool) error {
 	if o.host == "" {
 		return errors.New("ider mount needs -H <amt-ip>: AMT offers IDE-R only over the network")
 	}
@@ -102,8 +104,12 @@ func iderMount(o opts, cdPath, floppyPath string, floppyRW bool, mode string, st
 	srv.CD, srv.Floppy = cd, floppy
 	srv.Start, srv.Debug = start, dbg
 	srv.Enabled = func() {
-		fmt.Fprintf(os.Stderr, "IDE-R: %s attached on %s (start: %s). Ctrl-C to detach.\n",
-			strings.Join(what, ", "), o.host, mode)
+		hint := " Ctrl-C to detach."
+		if stop != nil {
+			hint = ""
+		}
+		fmt.Fprintf(os.Stderr, "IDE-R: %s attached on %s (start: %s).%s\r\n",
+			strings.Join(what, ", "), o.host, mode, hint)
 	}
 
 	sig := make(chan os.Signal, 1)
@@ -116,30 +122,32 @@ func iderMount(o opts, cdPath, floppyPath string, floppyRW bool, mode string, st
 	defer tick.Stop()
 	var last int64
 	report := func() {
-		fmt.Fprintf(os.Stderr, "IDE-R: %d commands, %.1f MiB read, %.2f MiB written\n",
+		fmt.Fprintf(os.Stderr, "IDE-R: %d commands, %.1f MiB read, %.2f MiB written\r\n",
 			srv.Stats.Commands.Load(), float64(srv.Stats.BytesRead.Load())/(1<<20), float64(srv.Stats.BytesWritten.Load())/(1<<20))
 	}
 	for {
 		select {
 		case <-sig:
-			conn.Close()
-			<-done
-			report()
-			fmt.Fprintln(os.Stderr, "IDE-R: detached")
-			return nil
+		case <-stop:
 		case err := <-done:
 			report()
 			if errors.Is(err, io.EOF) {
-				fmt.Fprintln(os.Stderr, "IDE-R: session closed by AMT")
+				fmt.Fprint(os.Stderr, "IDE-R: session closed by AMT\r\n")
 				return nil
 			}
 			return fmt.Errorf("IDE-R: %w", err)
 		case <-tick.C:
 			// Report only actual data transfer; the host OS polls the drive constantly.
-			if n := srv.Stats.BytesRead.Load() + srv.Stats.BytesWritten.Load(); n != last {
+			if n := srv.Stats.BytesRead.Load() + srv.Stats.BytesWritten.Load(); n != last && !quiet {
 				last = n
 				report()
 			}
+			continue
 		}
+		conn.Close()
+		<-done
+		report()
+		fmt.Fprint(os.Stderr, "IDE-R: detached\r\n")
+		return nil
 	}
 }

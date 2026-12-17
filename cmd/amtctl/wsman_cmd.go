@@ -96,13 +96,21 @@ func wsmanClient(o opts) (*wsman.Client, error) {
 		c.Password = p
 		return c, nil
 	}
+	if promptedPassword != "" {
+		c.Password = promptedPassword
+		return c, nil
+	}
 	p, err := readPassword(fmt.Sprintf("AMT password for %s: ", c.Username))
 	if err != nil {
 		return nil, err
 	}
-	c.Password = p
+	c.Password, promptedPassword = p, p
 	return c, nil
 }
+
+// promptedPassword keeps an interactively entered password for further
+// sessions of the same call (kvm proxy with sol/IDE-R).
+var promptedPassword string
 
 func parseSelectors(args []string) (wsman.Selectors, error) {
 	sel := wsman.Selectors{}

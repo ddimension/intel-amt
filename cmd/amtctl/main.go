@@ -106,11 +106,12 @@ commands:
                     report the host FQDN to AMT like LMS (local, AMTHI)
   hostname set [name=] [domain=] [shared=on|off] [osfqdn=]
                [dhcp-hostname=on|off] [ddns=on|off] [-n]
-  kvm view [gvncviewer|remmina|vncviewer] [via=redir|5900]
+  kvm view [gvncviewer|remmina|vncviewer] [via=redir|5900] [cd=ISO] [floppy=|floppy-rw=IMG]
+                  [ider=graceful|now|reboot] [sol]   + IDE-R and/or SOL console in the same call
                     start the proxy on a free port and open a viewer
                     (default: first found of gvncviewer, remmina,
                     vncviewer); ends when the viewer is closed (-H)
-  kvm proxy [listen=ADDR:PORT] [via=redir|5900] [viewer[=NAME]]
+  kvm proxy [listen=ADDR:PORT] [via=redir|5900] [viewer[=NAME]] [cd=…] [floppy=…] [sol]
                     VNC proxy for standard clients (TigerVNC, gtk-vnc,
                     Remmina): translates AMT's RFB dialect, follows
                     resolution changes. Default listen 127.0.0.1:5910,
