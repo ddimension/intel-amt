@@ -121,7 +121,7 @@ commands:
                [dhcp-hostname=on|off] [ddns=on|off] [-n]
   kvm view [gvncviewer|remmina|vncviewer] [via=redir|5900] [cd=ISO]
            [floppy=|floppy-rw=IMG] [ider=graceful|now|reboot]
-           [boot[=wait|cycle|reset|on]] [sol[=nobios]]
+           [boot[=wait|cycle|reset|on]] [sol[=nobios]] [power]
                     start the proxy on a free port and open a viewer
                     (default: first found of gvncviewer, remmina,
                     vncviewer); ends when the viewer is closed (-H).
@@ -133,7 +133,10 @@ commands:
                     and power it on via AMT (AMT applies the override only to
                     starts it initiates); =cycle|reset|on: that power action
                     right away (hard). An unused override
-                    is cleared at the end. Without sol, "BIOS output on SOL"
+                    is cleared at the end. power: offer XVP power control to
+                    the viewer (gvncviewer "Power" menu, noVNC): Shutdown =
+                    hard power off, Reboot = power cycle, Reset = hard reset
+                    (no OS shutdown). Without sol, "BIOS output on SOL"
                     is switched off for the session (BIOS on screen) and
                     restored afterwards. AMT reconnects are immediate
   kvm proxy [listen=ADDR:PORT] [via=redir|5900] [viewer[=NAME]] [cd=…] [floppy=…] [sol]

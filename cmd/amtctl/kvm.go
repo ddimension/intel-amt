@@ -71,7 +71,7 @@ func cmdKVM(o opts, args []string) error {
 	if args[0] == "view" { // kvm view [NAME] [via=...] = proxy + viewer
 		rest := []string{"viewer"}
 		for _, a := range args[1:] {
-			if strings.Contains(a, "=") || a == "sol" {
+			if strings.Contains(a, "=") || a == "sol" || a == "boot" || a == "power" {
 				rest = append(rest, a)
 			} else {
 				rest[0] = "viewer=" + a

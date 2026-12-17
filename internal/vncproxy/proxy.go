@@ -25,6 +25,9 @@ type Config struct {
 	ClientPassword string
 	// Grace keeps the AMT session open after the last client left.
 	Grace time.Duration
+	// Power, if set, offers XVP power control to clients (op: "shutdown",
+	// "reboot" or "reset").
+	Power func(op string) error
 	Log   func(string, ...any)
 	Debug func(string, ...any)
 }
@@ -520,9 +523,11 @@ func (p *Proxy) clientReader(c *client) error {
 			if err != nil {
 				return err
 			}
-			var z, d, x bool
+			var z, d, x, xvp bool
 			for i := 0; i < n; i++ {
 				switch int32(binary.BigEndian.Uint32(e[4*i:])) {
+				case encXVP:
+					xvp = true
 				case encZRLE:
 					z = true
 				case encDesktopSize:
@@ -534,6 +539,12 @@ func (p *Proxy) clientReader(c *client) error {
 			p.mu.Lock()
 			c.zrle, c.desk, c.extDesk = z, d, x
 			p.mu.Unlock()
+			if xvp && p.cfg.Power != nil {
+				// XVP_INIT: the client may now offer shutdown/reboot/reset.
+				if err := c.write([]byte{msgXVP, 0, 1, xvpInit}); err != nil {
+					return err
+				}
+			}
 		case 3: // FramebufferUpdateRequest
 			b, err := readN(r, 9)
 			if err != nil {
@@ -567,6 +578,25 @@ func (p *Proxy) clientReader(c *client) error {
 			}
 			if _, err := readN(r, int(binary.BigEndian.Uint32(b[3:]))); err != nil {
 				return err
+			}
+		case msgXVP: // power control request
+			b, err := readN(r, 3)
+			if err != nil {
+				return err
+			}
+			op := map[byte]string{2: "shutdown", 3: "reboot", 4: "reset"}[b[2]]
+			if p.cfg.Power == nil || op == "" {
+				if err := c.write([]byte{msgXVP, 0, 1, xvpFail}); err != nil {
+					return err
+				}
+				continue
+			}
+			p.logf("client %s: power %s", c.addr, op)
+			if err := p.cfg.Power(op); err != nil {
+				p.logf("power %s failed: %v", op, err)
+				if err := c.write([]byte{msgXVP, 0, 1, xvpFail}); err != nil {
+					return err
+				}
 			}
 		case 251: // SetDesktopSize: the host decides its resolution
 			b, err := readN(r, 7)
@@ -706,3 +736,11 @@ func (p *Proxy) buildUpdate(c *client) ([]byte, string) {
 	}
 	return msg, ""
 }
+
+// XVP (RFB power control extension).
+const (
+	encXVP  = -309
+	msgXVP  = 250
+	xvpFail = 0
+	xvpInit = 1
+)

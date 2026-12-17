@@ -35,7 +35,7 @@ func kvmProxy(o opts, args []string) error {
 	}
 	listen, via, viewer, listenSet := "127.0.0.1:5910", "redir", "", false
 	var cd, floppy, iderStart string
-	var floppyRW, sol, solBIOS, boot bool
+	var floppyRW, sol, solBIOS, boot, power bool
 	var bootAction string
 	for _, a := range args {
 		k, v, ok := strings.Cut(a, "=")
@@ -46,6 +46,8 @@ func kvmProxy(o opts, args []string) error {
 			floppy, floppyRW = v, k == "floppy-rw"
 		case ok && k == "ider" && iderStartModes[v] != 0:
 			iderStart = v
+		case !ok && k == "power":
+			power = true
 		case !ok && k == "boot":
 			boot = true
 		case ok && k == "boot" && (v == "cycle" || v == "reset" || v == "on" || v == "wait"):
@@ -62,7 +64,7 @@ func kvmProxy(o opts, args []string) error {
 				viewer = v
 			}
 		default:
-			return usageError("kvm proxy [listen=ADDR:PORT] [via=redir|5900] [viewer[=auto|gvncviewer|remmina|vncviewer]] [cd=ISO] [floppy=|floppy-rw=IMG] [ider=graceful|now|reboot] [boot[=wait|cycle|reset|on]] [sol[=nobios]]")
+			return usageError("kvm proxy [listen=ADDR:PORT] [via=redir|5900] [viewer[=auto|gvncviewer|remmina|vncviewer]] [cd=ISO] [floppy=|floppy-rw=IMG] [ider=graceful|now|reboot] [boot[=wait|cycle|reset|on]] [sol[=nobios]] [power]")
 		}
 	}
 	var vw *viewerCmd
@@ -123,6 +125,16 @@ func kvmProxy(o opts, args []string) error {
 				return nil, nil, nil, err
 			}
 			return c, c, c, nil
+		}
+	}
+	if power {
+		// XVP power buttons in the viewer: hard AMT power actions.
+		cfg.Power = func(op string) error {
+			c, err := wsmanClient(o)
+			if err != nil {
+				return err
+			}
+			return requestPower(c, map[string]int{"shutdown": 8, "reboot": 5, "reset": 10}[op])
 		}
 	}
 	l, err := net.Listen("tcp", listen)
