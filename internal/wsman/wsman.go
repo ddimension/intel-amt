@@ -175,6 +175,7 @@ func (c *Client) post(body []byte) (*http.Response, []byte, error) {
 		b.Write(body)
 		return b.Bytes()
 	}
+	fresh := false // digest taken from a challenge in this call
 	for attempt := 0; attempt < 3; attempt++ {
 		raw, err := c.T(build(), httpComplete)
 		if err != nil && len(raw) == 0 {
@@ -188,8 +189,10 @@ func (c *Client) post(body []byte) (*http.Response, []byte, error) {
 		resp.Body.Close()
 		if resp.StatusCode == http.StatusUnauthorized {
 			ch := resp.Header.Get("WWW-Authenticate")
-			stale := strings.Contains(strings.ToLower(ch), "stale=true")
-			if c.digest != nil && !stale {
+			// AMT expires nonces (long idle, host power change) without
+			// saying stale=true: retry once with the new challenge; only a
+			// failure with a fresh nonce is a real authentication error.
+			if c.digest != nil && fresh {
 				return resp, rb, errors.New("authentication failed (HTTP 401)")
 			}
 			if c.Username == "" {
@@ -199,7 +202,7 @@ func (c *Client) post(body []byte) (*http.Response, []byte, error) {
 			if err != nil {
 				return resp, rb, err
 			}
-			c.digest = d
+			c.digest, fresh = d, true
 			continue
 		}
 		return resp, rb, nil

@@ -48,7 +48,7 @@ func kvmProxy(o opts, args []string) error {
 			iderStart = v
 		case !ok && k == "boot":
 			boot = true
-		case ok && k == "boot" && (v == "cycle" || v == "reset" || v == "on"):
+		case ok && k == "boot" && (v == "cycle" || v == "reset" || v == "on" || v == "wait"):
 			boot, bootAction = true, v
 		case !ok && k == "sol", ok && k == "sol" && v == "nobios":
 			sol, solBIOS = true, !ok
@@ -62,7 +62,7 @@ func kvmProxy(o opts, args []string) error {
 				viewer = v
 			}
 		default:
-			return usageError("kvm proxy [listen=ADDR:PORT] [via=redir|5900] [viewer[=auto|gvncviewer|remmina|vncviewer]] [cd=ISO] [floppy=|floppy-rw=IMG] [ider=graceful|now|reboot] [boot[=cycle|reset|on]] [sol[=nobios]]")
+			return usageError("kvm proxy [listen=ADDR:PORT] [via=redir|5900] [viewer[=auto|gvncviewer|remmina|vncviewer]] [cd=ISO] [floppy=|floppy-rw=IMG] [ider=graceful|now|reboot] [boot[=wait|cycle|reset|on]] [sol[=nobios]]")
 		}
 	}
 	var vw *viewerCmd
@@ -167,7 +167,7 @@ func kvmProxy(o opts, args []string) error {
 	stop, quit := make(chan struct{}), make(chan struct{})
 	var wg sync.WaitGroup
 	defer func() { close(stop); wg.Wait() }()
-	var onAttached func()
+	var onAttached func(first bool)
 	if boot {
 		if cd == "" {
 			return errors.New("boot needs cd=ISO")
@@ -178,10 +178,24 @@ func kvmProxy(o opts, args []string) error {
 		if sol && solBIOS {
 			args = append(args, "sol") // keep BIOS output on SOL
 		}
-		if bootAction != "" {
+		if bootAction != "" && bootAction != "wait" {
 			args = append(args, bootAction)
 		}
-		onAttached = func() {
+		reattached := make(chan struct{}, 1)
+		onAttached = func(first bool) {
+			if !first {
+				select {
+				case reattached <- struct{}{}:
+				default:
+				}
+				return
+			}
+			if bootAction == "wait" {
+				if err := waitOffThenOn(o, stop, args, reattached); err != nil {
+					fmt.Fprintf(os.Stderr, "amtctl: %v\r\n", err)
+				}
+				return
+			}
 			if err := cmdBootdev(o, args); err != nil {
 				fmt.Fprintf(os.Stderr, "amtctl: bootdev ider: %v\r\n", err)
 			}
@@ -369,4 +383,43 @@ func bootRestorer(o opts) (func(), error) {
 		}
 		fmt.Fprint(os.Stderr, "boot override cleared (back to BIOS boot order)\r\n")
 	}, nil
+}
+
+// waitOffThenOn waits until the host is powered off (shut down from the
+// OS, e.g. "poweroff" in the SOL console) and then powers it on through AMT:
+// AMT applies its boot override only to a start it initiates itself.
+func waitOffThenOn(o opts, stop <-chan struct{}, bootArgs []string, reattached <-chan struct{}) error {
+	c, err := wsmanClient(o)
+	if err != nil {
+		return err
+	}
+	fmt.Fprint(os.Stderr, "boot: waiting for the host to power off (shut the OS down, e.g. poweroff); AMT then powers it on\r\n")
+	for {
+		st, err := powerState(c)
+		if err == nil && st != "2" { // 2 = on (S0)
+			break
+		}
+		select {
+		case <-stop:
+			return nil
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	// AMT drops IDE-R at power-off and may clear the boot override: wait
+	// for the IDE-R reconnect, then set the override right before power-on.
+	select {
+	case <-reattached:
+	case <-time.After(10 * time.Second):
+		fmt.Fprint(os.Stderr, "boot: IDE-R not re-attached within 10 s, trying anyway\r\n")
+	case <-stop:
+		return nil
+	}
+	if err := cmdBootdev(o, bootArgs); err != nil {
+		return fmt.Errorf("bootdev ider: %w", err)
+	}
+	fmt.Fprint(os.Stderr, "boot: host is off, powering on via AMT\r\n")
+	if err := requestPower(c, 2); err != nil {
+		return fmt.Errorf("power on: %w", err)
+	}
+	return nil
 }

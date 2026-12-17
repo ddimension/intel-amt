@@ -53,7 +53,7 @@ func cmdIDER(o opts, args []string) error {
 
 // iderMount serves the images until Ctrl-C, the end of the session or stop
 // is closed. quiet suppresses the transfer progress lines.
-func iderMount(o opts, cdPath, floppyPath string, floppyRW bool, mode string, start int, stop <-chan struct{}, quiet bool, onAttached func()) error {
+func iderMount(o opts, cdPath, floppyPath string, floppyRW bool, mode string, start int, stop <-chan struct{}, quiet bool, onAttached func(first bool)) error {
 	if o.host == "" {
 		return errors.New("ider mount needs -H <amt-ip>: AMT offers IDE-R only over the network")
 	}
@@ -94,63 +94,111 @@ func iderMount(o opts, cdPath, floppyPath string, floppyRW bool, mode string, st
 		dbg = func(f string, a ...any) { fmt.Fprintf(os.Stderr, "debug: "+f+"\n", a...) }
 	}
 	dial, _ := dialer(o, portRedir, portRedirTLS, redirDialTimeout(o))
-	r, w, conn, err := redir.DialIDER(dial, c.Username, c.Password, 15*time.Second, dbg)
+	connect := func() (*ider.Server, io.Closer, error) {
+		r, w, conn, err := redir.DialIDER(dial, c.Username, c.Password, 15*time.Second, dbg)
+		if err != nil {
+			return nil, nil, err
+		}
+		srv := ider.New(r, w)
+		srv.CD, srv.Floppy = cd, floppy
+		srv.Start, srv.Debug = start, dbg
+		return srv, conn, nil
+	}
+	srv, conn, err := connect()
 	if err != nil {
 		return fmt.Errorf("IDE-R %s: %w", o.host, err)
 	}
-	defer conn.Close()
-
-	srv := ider.New(r, w)
-	srv.CD, srv.Floppy = cd, floppy
-	srv.Start, srv.Debug = start, dbg
-	srv.Enabled = func() {
-		hint := " Ctrl-C to detach."
-		if stop != nil {
-			hint = ""
-		}
-		fmt.Fprintf(os.Stderr, "IDE-R: %s attached on %s (start: %s).%s\r\n",
-			strings.Join(what, ", "), o.host, mode, hint)
-		if onAttached != nil {
-			go onAttached()
+	first := true
+	var stats ider.Stats // totals over reconnects
+	attached := func(s *ider.Server) {
+		s.Enabled = func() {
+			if !first {
+				fmt.Fprint(os.Stderr, "IDE-R: attached again\r\n")
+				if onAttached != nil {
+					go onAttached(false)
+				}
+				return
+			}
+			first = false
+			hint := " Ctrl-C to detach."
+			if stop != nil {
+				hint = ""
+			}
+			fmt.Fprintf(os.Stderr, "IDE-R: %s attached on %s (start: %s).%s\r\n",
+				strings.Join(what, ", "), o.host, mode, hint)
+			if onAttached != nil {
+				go onAttached(true)
+			}
 		}
 	}
+	attached(srv)
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sig)
-	done := make(chan error, 1)
-	go func() { done <- srv.Run() }()
-
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
 	var last int64
+	total := func() (n, rd, wr int64) {
+		return stats.Commands.Load() + srv.Stats.Commands.Load(), stats.BytesRead.Load() + srv.Stats.BytesRead.Load(),
+			stats.BytesWritten.Load() + srv.Stats.BytesWritten.Load()
+	}
 	report := func() {
-		fmt.Fprintf(os.Stderr, "IDE-R: %d commands, %.1f MiB read, %.2f MiB written\r\n",
-			srv.Stats.Commands.Load(), float64(srv.Stats.BytesRead.Load())/(1<<20), float64(srv.Stats.BytesWritten.Load())/(1<<20))
+		n, rd, wr := total()
+		fmt.Fprintf(os.Stderr, "IDE-R: %d commands, %.1f MiB read, %.2f MiB written\r\n", n, float64(rd)/(1<<20), float64(wr)/(1<<20))
 	}
 	for {
-		select {
-		case <-sig:
-		case <-stop:
-		case err := <-done:
-			report()
-			if errors.Is(err, io.EOF) {
-				fmt.Fprint(os.Stderr, "IDE-R: session closed by AMT\r\n")
-				return nil
+		done := make(chan error, 1)
+		go func(s *ider.Server) { done <- s.Run() }(srv)
+		var runErr error
+	wait:
+		for {
+			select {
+			case <-sig:
+				break wait
+			case <-stop:
+				break wait
+			case runErr = <-done:
+				break wait
+			case <-tick.C:
+				// Report only actual data transfer; the host OS polls the drive constantly.
+				if _, rd, wr := total(); rd+wr != last && !quiet {
+					last = rd + wr
+					report()
+				}
 			}
-			return fmt.Errorf("IDE-R: %w", err)
-		case <-tick.C:
-			// Report only actual data transfer; the host OS polls the drive constantly.
-			if n := srv.Stats.BytesRead.Load() + srv.Stats.BytesWritten.Load(); n != last && !quiet {
-				last = n
-				report()
-			}
-			continue
 		}
+		if runErr == nil { // user or caller ended the session
+			conn.Close()
+			<-done
+			report()
+			fmt.Fprint(os.Stderr, "IDE-R: detached\r\n")
+			return nil
+		}
+		// AMT dropped the session (e.g. the host powered off): reconnect
+		// at once, then every 200 ms, so the drives are back for the boot.
 		conn.Close()
-		<-done
-		report()
-		fmt.Fprint(os.Stderr, "IDE-R: detached\r\n")
-		return nil
+		stats.Commands.Add(srv.Stats.Commands.Load())
+		stats.BytesRead.Add(srv.Stats.BytesRead.Load())
+		stats.BytesWritten.Add(srv.Stats.BytesWritten.Load())
+		lost := time.Now()
+		fmt.Fprintf(os.Stderr, "IDE-R: connection lost (%v), reconnecting\r\n", runErr)
+		for {
+			if srv, conn, err = connect(); err == nil {
+				break
+			}
+			if time.Since(lost) > 10*time.Minute {
+				return fmt.Errorf("IDE-R %s: no reconnect within 10 min: %w", o.host, err)
+			}
+			select {
+			case <-sig:
+				return nil
+			case <-stop:
+				return nil
+			case <-time.After(200 * time.Millisecond):
+			}
+		}
+		attached(srv)
+		fmt.Fprintf(os.Stderr, "IDE-R: reconnected after %d ms\r\n", time.Since(lost).Milliseconds())
 	}
 }
