@@ -174,7 +174,9 @@ func kvmProxy(o opts, args []string) error {
 		}()
 	}
 	if sol {
+		wg.Add(1) // wait for SOL to restore its settings before exiting
 		go func() {
+			defer wg.Done()
 			if err := solActivate(o, stop, solBIOS); err != nil {
 				fmt.Fprintf(os.Stderr, "amtctl: %v\r\n", err)
 			}
