@@ -1,0 +1,10 @@
+[Unit]
+Description=Set Intel AMT clock from the host clock (amtctl time sync)
+After=time-sync.target
+Wants=time-sync.target
+ConditionPathExists=/dev/mei0
+
+[Service]
+Type=oneshot
+# -L: local $$OsAdmin account via LME, no password needed
+ExecStart=/usr/local/sbin/amtctl -L time sync

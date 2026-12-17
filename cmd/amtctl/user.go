@@ -22,7 +22,7 @@ var realmNames = []string{"", "", "Redirection", "PT Administration", "Hardware 
 	"ACL Realm", "", "", "Local System"}
 
 var realmPresets = map[string][]int{
-	"admin":  {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21},
+	"admin":  {2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21},
 	"kvm":    {2, 5, 13},
 	"viewer": {4, 13, 19},
 }

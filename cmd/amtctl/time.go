@@ -73,7 +73,8 @@ func cmdTime(o opts, args []string) error {
 		row(t, "Local time", time.Unix(tm1, 0).Format("2006-01-02 15:04:05 MST"))
 		row(t, "Drift", fmtDrift(drift))
 		if v := wsman.FieldValue(svc, "LocalTimeSyncEnabled"); v != "" {
-			row(t, "Local time sync", onoff(map[string]string{"0": "false", "1": "true"}[v]))
+			// 0 = default true, 1 = configured true, 2 = false ($$OsAdmin may set the clock unless 2)
+			row(t, "Local time sync", map[string]string{"0": "allowed (default)", "1": "allowed (configured)", "2": "not allowed"}[v]+" ("+v+")")
 		}
 		if v := wsman.FieldValue(svc, "TimeSource"); v != "" {
 			n := srcNames[v]

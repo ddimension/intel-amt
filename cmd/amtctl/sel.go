@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -53,7 +55,18 @@ func readEventLog(o opts) ([]eventlog.Event, error) {
 			iter = n
 		}
 	}
-	return evs, nil
+	return chronological(evs), nil
+}
+
+// chronological orders records oldest first. AMT 12 delivers the newest
+// record first, AMT 7 the oldest; records of the same second keep AMT's
+// relative order.
+func chronological(evs []eventlog.Event) []eventlog.Event {
+	if len(evs) > 1 && evs[0].Time.After(evs[len(evs)-1].Time) {
+		slices.Reverse(evs)
+	}
+	sort.SliceStable(evs, func(i, j int) bool { return evs[i].Time.Before(evs[j].Time) })
+	return evs
 }
 
 var overwritePolicies = map[string]string{"0": "unknown", "2": "wraps when full", "7": "never overwrites", "32768": "DMTF reserved"}
