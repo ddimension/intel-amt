@@ -79,7 +79,8 @@ commands:
                     needs ForceUEFIHTTPSBoot); user:pass@ in the URL is sent
                     as HTTP basic auth
   sol status        SOL/IDE-R redirection state
-  sol activate      serial console via AMT (-H only); end with ~. at line
+  sol activate [nobios]  serial console via AMT (-H only); BIOS output on SOL is
+                    switched on for the session and back off afterwards; end with ~. at line
                     start, ~? for help. Host side: getty on ttyS4
   ider status       same as sol status (shared redirection service)
   ider mount [cd=]<image.iso> [floppy=|floppy-rw=<image.img>] [graceful|now|reboot]

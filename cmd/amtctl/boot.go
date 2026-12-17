@@ -241,3 +241,29 @@ func boolArg(v string) (string, error) {
 	}
 	return "", fmt.Errorf("expected on/off, got %q", v)
 }
+
+// setBIOSOnSOL switches only UseSOL (BIOS/POST output on SOL for the next
+// boot), keeping any boot device override. It reports whether it changed
+// anything, so the caller can switch it back.
+func setBIOSOnSOL(c *wsman.Client, on bool) (bool, error) {
+	cur, err := readBootSettings(c)
+	if err != nil {
+		return false, err
+	}
+	want := fmt.Sprint(on)
+	if wsman.FieldValue(cur, "UseSOL") == want {
+		return false, nil
+	}
+	omit := map[string]bool{"BIOSLastStatus": true, "OptionsCleared": true,
+		"UEFIHTTPSBootEnabled": true, "WinREBootEnabled": true, "UEFILocalPBABootEnabled": true}
+	if _, err := c.Put(bootSettingClass, wsman.Selectors{"InstanceID": bootSettingID},
+		wsman.InstanceXML(bootSettingClass, cur, map[string]string{"UseSOL": want}, omit)); err != nil {
+		return false, fmt.Errorf("put %s: %w", bootSettingClass, err)
+	}
+	if on {
+		if err := setBootConfigRole(c); err != nil {
+			return true, err
+		}
+	}
+	return true, nil
+}

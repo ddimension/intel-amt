@@ -34,7 +34,7 @@ func kvmProxy(o opts, args []string) error {
 	}
 	listen, via, viewer, listenSet := "127.0.0.1:5910", "redir", "", false
 	var cd, floppy, iderStart string
-	var floppyRW, sol bool
+	var floppyRW, sol, solBIOS bool
 	for _, a := range args {
 		k, v, ok := strings.Cut(a, "=")
 		switch {
@@ -44,8 +44,8 @@ func kvmProxy(o opts, args []string) error {
 			floppy, floppyRW = v, k == "floppy-rw"
 		case ok && k == "ider" && iderStartModes[v] != 0:
 			iderStart = v
-		case !ok && k == "sol":
-			sol = true
+		case !ok && k == "sol", ok && k == "sol" && v == "nobios":
+			sol, solBIOS = true, !ok
 		case ok && k == "listen":
 			listen, listenSet = v, true
 		case ok && k == "via" && (v == "redir" || v == "5900"):
@@ -56,7 +56,7 @@ func kvmProxy(o opts, args []string) error {
 				viewer = v
 			}
 		default:
-			return usageError("kvm proxy [listen=ADDR:PORT] [via=redir|5900] [viewer[=auto|gvncviewer|remmina|vncviewer]] [cd=ISO] [floppy=|floppy-rw=IMG] [ider=graceful|now|reboot] [sol]")
+			return usageError("kvm proxy [listen=ADDR:PORT] [via=redir|5900] [viewer[=auto|gvncviewer|remmina|vncviewer]] [cd=ISO] [floppy=|floppy-rw=IMG] [ider=graceful|now|reboot] [sol[=nobios]]")
 		}
 	}
 	var vw *viewerCmd
@@ -151,7 +151,7 @@ func kvmProxy(o opts, args []string) error {
 	}
 	if sol {
 		go func() {
-			if err := solActivate(o, stop); err != nil {
+			if err := solActivate(o, stop, solBIOS); err != nil {
 				fmt.Fprintf(os.Stderr, "amtctl: %v\r\n", err)
 			}
 			close(quit)

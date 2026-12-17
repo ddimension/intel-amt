@@ -57,13 +57,22 @@ func cmdSOL(o opts, args []string) error {
 		row(t, "Host serial port", "AMT SOL UART (PCI 00:16.3), on Linux usually ttyS4")
 		return t.Flush()
 	case "activate":
-		return solActivate(o, nil)
+		bios := true
+		for _, a := range args[1:] {
+			if a != "nobios" {
+				return usageError("sol activate [nobios]")
+			}
+			bios = false
+		}
+		return solActivate(o, nil, bios)
 	}
 	return usage
 }
 
 // solActivate runs an interactive SOL session; it also ends when stop is closed.
-func solActivate(o opts, stop <-chan struct{}) error {
+// With bios, BIOS/POST output on SOL is switched on for the session (no
+// boot device change) and switched back afterwards.
+func solActivate(o opts, stop <-chan struct{}, bios bool) error {
 	if o.host == "" {
 		return errors.New("sol activate needs -H <amt-ip>: AMT offers SOL only over the network (locally use the host's serial port, e.g. /dev/ttyS4)")
 	}
@@ -81,6 +90,22 @@ func solActivate(o opts, stop <-chan struct{}) error {
 		return fmt.Errorf("SOL %s: %w", o.host, err)
 	}
 	defer s.Close()
+	if bios {
+		changed, err := setBIOSOnSOL(c, true)
+		switch {
+		case err != nil:
+			fmt.Fprintf(os.Stderr, "amtctl: BIOS output on SOL not enabled: %v\n", err)
+		case changed:
+			fmt.Fprint(os.Stderr, "[BIOS output on SOL enabled for the next boot; reset when the session ends]\n")
+			defer func() {
+				if _, err := setBIOSOnSOL(c, false); err != nil {
+					fmt.Fprintf(os.Stderr, "amtctl: could not switch BIOS output on SOL back off: %v\r\n", err)
+				} else {
+					fmt.Fprint(os.Stderr, "[BIOS output on SOL switched back off]\r\n")
+				}
+			}()
+		}
+	}
 
 	interactive := false
 	if old, err := unix.IoctlGetTermios(0, unix.TCGETS); err == nil {
