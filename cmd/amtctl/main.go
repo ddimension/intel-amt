@@ -83,6 +83,10 @@ commands:
                     until Ctrl-C; boot from it with "bootdev ider cycle"
   kvm status|check|enable|disable
                     check: test the VNC (RFB) password on port 5900 (-H)
+  mei status        host-ME interface: state, users, AMTHI/LME connect test
+  mei reset [-n] [-f]
+                    repair a host-ME interface whose clients do not answer
+                    ("bad address"): rebind the mei_me driver (local, root)
   hostname [status]   AMT host name/domain, FQDN mode, host OS FQDN (as LMS
                     reports it), DHCP/DDNS name settings
   hostname sync [FQDN] [-n]
@@ -284,6 +288,8 @@ func run(o opts, args []string) error {
 		return cmdKVM(o, args[1:])
 	case args[0] == "hostname":
 		return cmdHostname(o, args[1:])
+	case args[0] == "mei":
+		return cmdMEI(o, args[1:])
 	case args[0] == "wsman":
 		return cmdWsman(o, args[1:])
 	case cmd == "cira status":

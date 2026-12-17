@@ -90,6 +90,9 @@ func Open(dev, guid string) (*Client, error) {
 		if errno == unix.ENOTTY || errno == unix.ENODEV {
 			return nil, fmt.Errorf("connect ME client %s: %w (client not present, no AMT on this platform?)", guid, errno)
 		}
+		if errno == unix.EFAULT {
+			return nil, fmt.Errorf("connect ME client %s: %w (the ME did not answer the connect request; 'amtctl mei reset' resets the host-ME interface)", guid, errno)
+		}
 		return nil, fmt.Errorf("connect ME client %s: %w", guid, errno)
 	}
 	return &Client{
