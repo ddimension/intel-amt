@@ -51,13 +51,15 @@ const (
 
 // Stats are updated atomically while serving.
 type Stats struct {
-	Commands  atomic.Int64
-	BytesRead atomic.Int64
+	Commands     atomic.Int64
+	BytesRead    atomic.Int64
+	BytesWritten atomic.Int64
 }
 
 // Medium is an image backing one of the two drives.
 type Medium struct {
 	R    io.ReaderAt
+	W    io.WriterAt // non-nil: writable (floppy only)
 	Size int64
 }
 
@@ -80,6 +82,10 @@ type Server struct {
 	// error status (on USB-R the transfer otherwise hangs).
 	writeDev  byte
 	writeLeft int
+	writeOff  int64 // file offset for accepted writes
+	writeOK   bool  // write accepted (else rejected after taking the data)
+	writeErr  error
+	lastData  []byte
 }
 
 // New prepares a server; set CD and/or Floppy before Run.
@@ -92,8 +98,13 @@ func New(r io.Reader, w io.Writer) *Server {
 }
 
 // OpenFloppy opens a floppy/disk image (size a multiple of 512 bytes).
-func OpenFloppy(path string) (*os.File, int64, error) {
-	f, err := os.Open(path)
+// With rw the file is opened for writing.
+func OpenFloppy(path string, rw bool) (*os.File, int64, error) {
+	flag := os.O_RDONLY
+	if rw {
+		flag = os.O_RDWR
+	}
+	f, err := os.OpenFile(path, flag, 0)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -336,15 +347,34 @@ func (s *Server) handle(h []byte) error {
 			return err
 		}
 		n := int(binary.LittleEndian.Uint16(b[1:]))
-		if _, err := s.readN(n); err != nil {
+		data, err := s.readN(n)
+		if err != nil {
 			return err
 		}
+		s.lastData = data
 		s.logf("ider < data from host, %d bytes (%d still announced)", n, s.writeLeft-n)
+		if s.writeOK && s.writeErr == nil {
+			data := s.lastData
+			m, _, _ := s.medium(s.writeDev)
+			if _, err := m.W.WriteAt(data, s.writeOff); err != nil {
+				s.writeErr = err
+			} else {
+				s.writeOff += int64(len(data))
+				s.Stats.BytesWritten.Add(int64(len(data)))
+			}
+		}
 		if s.writeLeft -= n; s.writeLeft > 0 {
 			return s.getDataFromHost()
 		}
-		// All data taken: reject the write (read-only media).
 		s.writeLeft = 0
+		switch {
+		case s.writeOK && s.writeErr == nil:
+			return s.endGood(s.writeDev)
+		case s.writeOK:
+			s.logf("ider: write to image failed: %v", s.writeErr)
+			return s.endError(s.writeDev, 0x03, 0x0c, 0) // medium error: write error
+		}
+		// All data taken: reject the write (read-only media).
 		return s.endError(s.writeDev, 0x07, 0x27, 0)
 	}
 	return fmt.Errorf("IDE-R: unknown message 0x%02x", h[0])
@@ -356,15 +386,30 @@ func (s *Server) getDataFromHost() error {
 	return s.send(cmdGetDataFromHost, []byte{0, byte(n), byte(n >> 8), 0, 0xb5, 0, 0, 0, byte(n), byte(n >> 8), s.writeDev, 0x58, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, false, false)
 }
 
-// rejectWrite takes the host's write data (n blocks) and then reports
-// "write protected", like MeshCommander but in chunks of the write buffer.
-func (s *Server) rejectWrite(dev byte, n uint32) error {
-	_, shift, _ := s.medium(dev)
+// write takes the host's write data (n blocks at lba) in chunks of the
+// write buffer. On a writable medium it goes into the image; otherwise it
+// is rejected as "write protected" (like MeshCommander) once all data is in.
+func (s *Server) write(dev byte, lba, n uint32) error {
+	m, shift, blocks := s.medium(dev)
+	if m == nil {
+		return s.endError(dev, 0x02, 0x3a, 0)
+	}
+	s.writeOK = m.W != nil && uint64(lba)+uint64(n) <= uint64(blocks)
+	s.writeErr = nil
 	if n == 0 {
+		if m.W != nil {
+			return s.endGood(dev)
+		}
 		return s.endError(dev, 0x07, 0x27, 0)
 	}
-	s.writeDev, s.writeLeft = dev, int(n)<<shift
+	s.writeDev, s.writeLeft, s.writeOff = dev, int(n)<<shift, int64(lba)<<shift
 	return s.getDataFromHost()
+}
+
+// writable reports whether the drive's medium accepts writes.
+func (s *Server) writable(dev byte) bool {
+	m, _, _ := s.medium(dev)
+	return m != nil && m.W != nil
 }
 
 // toggle asks AMT to attach the IDE-R device to the host.
@@ -425,9 +470,12 @@ func (s *Server) scsi(dev, devFlags byte, cdb []byte, dma bool) error {
 		if n == 0 {
 			n = 256
 		}
-		return s.rejectWrite(dev, n)
+		lba := uint32(cdb[1]&0x1f)<<16 | uint32(cdb[2])<<8 | uint32(cdb[3])
+		return s.write(dev, lba, n)
 	case 0x2a, 0x2e: // WRITE(10), WRITE AND VERIFY(10)
-		return s.rejectWrite(dev, uint32(be16(cdb[7:])))
+		return s.write(dev, be32(cdb[2:]), uint32(be16(cdb[7:])))
+	case 0x35: // SYNCHRONIZE CACHE: writes go straight to the image
+		return s.endGood(dev)
 	case 0x1a: // MODE SENSE(6)
 		if !present {
 			return s.endError(dev, 0x02, 0x3a, 0)
@@ -437,7 +485,11 @@ func (s *Server) scsi(dev, devFlags byte, cdb []byte, dma bool) error {
 			if cd {
 				typ = 0x05
 			}
-			return s.reply(dev, []byte{0, typ, 0x80, 0}, int(cdb[4]), dma) // 0x80 = write protected
+			wp := byte(0x80) // write protected
+			if s.writable(dev) {
+				wp = 0
+			}
+			return s.reply(dev, []byte{0, typ, wp, 0}, int(cdb[4]), dma)
 		}
 		return s.endError(dev, 0x05, 0x24, 0)
 	case 0x1b: // START STOP UNIT (eject)
@@ -538,6 +590,10 @@ func (s *Server) scsi(dev, devFlags byte, cdb []byte, dma bool) error {
 		}
 		if r == nil {
 			return s.endError(dev, 0x05, 0x24, 0)
+		}
+		if s.writable(dev) { // clear the write protect bit of the header copy
+			r = append([]byte(nil), r...)
+			r[3] &^= 0x80
 		}
 		return s.reply(dev, r, be16(cdb[7:]), dma)
 	case 0xac: // GET PERFORMANCE

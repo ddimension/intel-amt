@@ -74,13 +74,18 @@ commands:
   bootdev pxe|disk|cdrom|ider|bios|none [sol] [cycle|reset|on]
                     one-time boot override.
                     Applies only to the next AMT-initiated power action
+  bootdev https <https-url> [timeout=SEC] [cycle|reset|on] [-n]
+                    One Click Recovery: UEFI HTTPS boot from a URL (AMT 16+,
+                    needs ForceUEFIHTTPSBoot); user:pass@ in the URL is sent
+                    as HTTP basic auth
   sol status        SOL/IDE-R redirection state
   sol activate      serial console via AMT (-H only); end with ~. at line
                     start, ~? for help. Host side: getty on ttyS4
   ider status       same as sol status (shared redirection service)
-  ider mount [cd=]<image.iso> [floppy=<image.img>] [graceful|now|reboot]
+  ider mount [cd=]<image.iso> [floppy=|floppy-rw=<image.img>] [graceful|now|reboot]
                     serve a local ISO as CD/DVD and/or a disk image (512 byte
-                    sectors, read-only; > 1.44 MB as LS-120) as floppy drive
+                    sectors; floppy-rw= writes into the image; > 1.44 MB as
+                    LS-120) as floppy drive
                     to the host (-H only)
                     until Ctrl-C; boot from it with "bootdev ider cycle".
                     AMT 11+ presents it to the host as USB drive (USB-R)
@@ -115,6 +120,24 @@ commands:
   kvm set [port5900=on|off] [optin=on|off] [timeout=MIN] [screen=N] [rfbpass]
                     KVM redirection; rfbpass prompts (or AMT_RFB_PASSWORD),
                     8 chars with upper, lower, digit and special character
+  sel list [-n N]   AMT event log (newest first; -n = last N entries)
+  sel info          event log size and overwrite policy
+  fru [print]       hardware inventory (platform, baseboard, BIOS, CPU,
+                    memory modules, drives; gathered by the BIOS at boot)
+  alarm list        AMT alarm clock (wake-up timers)
+  alarm add <name> <YYYY-MM-DDTHH:MM[:SS]> [interval=<n>d|h|m] [keep] [-n]
+                    wake the host at a local time (AMT 8+); keep = do not
+                    delete a one-shot alarm after it fired
+  alarm del <name> [-n]
+  time [status]     AMT clock vs. local clock (drift)
+  time sync [-n]    set the AMT clock from the local clock
+  user list         AMT user accounts (digest ACL): handle, access, realms
+  user add <name> <realms|admin|kvm|viewer> [access=local|network|any] [-n]
+                    realms = comma list of numbers/names; password from
+                    AMT_NEW_PASSWORD or prompt (8-32 chars, upper, lower,
+                    digit, special)
+  user del <name> [-n]
+  user passwd <name> [-n]
   wsman get [-x] <Class> [Key=Value ...]
   wsman enum [-x] <Class>
                     raw WS-MAN (locally via LME or with -H); -x raw XML
@@ -294,6 +317,16 @@ func run(o opts, args []string) error {
 		return cmdSOL(o, args[1:])
 	case args[0] == "kvm":
 		return cmdKVM(o, args[1:])
+	case args[0] == "fru":
+		return cmdFRU(o, args[1:])
+	case args[0] == "alarm":
+		return cmdAlarm(o, args[1:])
+	case args[0] == "time":
+		return cmdTime(o, args[1:])
+	case args[0] == "user":
+		return cmdUser(o, args[1:])
+	case args[0] == "sel":
+		return cmdSEL(o, args[1:])
 	case args[0] == "hostname":
 		return cmdHostname(o, args[1:])
 	case args[0] == "mei":

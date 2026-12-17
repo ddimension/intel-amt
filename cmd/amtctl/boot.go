@@ -158,7 +158,7 @@ func setBootConfigRole(c *wsman.Client) error {
 // cmdBootdev sets a one-time boot override that AMT applies on the next
 // AMT-initiated power on / cycle / reset. Optionally triggers that action.
 func cmdBootdev(o opts, args []string) error {
-	usage := usageError("bootdev [status] | bootdev pxe|disk|cdrom|ider|bios|none [sol] [cycle|reset|on]")
+	usage := usageError("bootdev [status] | bootdev pxe|disk|cdrom|ider|bios|none [sol] [cycle|reset|on] | bootdev https <url> [timeout=SEC] [cycle|reset|on] [-n]")
 	c, err := wsmanClient(o)
 	if err != nil {
 		return err
@@ -169,6 +169,9 @@ func cmdBootdev(o opts, args []string) error {
 	}
 	if len(args) == 0 || args[0] == "status" {
 		return bootStatus(o, c, cur)
+	}
+	if args[0] == "https" {
+		return bootHTTPS(o, c, cur, args[1:])
 	}
 	target := args[0]
 	source, bios, ider := "", false, false

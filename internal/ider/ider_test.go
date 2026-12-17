@@ -168,3 +168,48 @@ func TestFloppy(t *testing.T) {
 		t.Errorf("CD without medium: %x", b)
 	}
 }
+
+type memImage struct{ b []byte }
+
+func (m *memImage) ReadAt(p []byte, off int64) (int, error)  { return copy(p, m.b[off:]), nil }
+func (m *memImage) WriteAt(p []byte, off int64) (int, error) { return copy(m.b[off:], p), nil }
+
+func TestFloppyWrite(t *testing.T) {
+	img := &memImage{b: make([]byte, 2880*512)}
+	var amt fakeAMT
+	open := make([]byte, 22)
+	binary.LittleEndian.PutUint16(open[8:], 1024)
+	binary.LittleEndian.PutUint16(open[10:], 512) // write buffer: 2 chunks for 2 sectors
+	amt.msg(cmdOpenSessionReply, open)
+	amt.msg(cmdFeaturesReply, []byte{featRegsToggle, 1, 0, 0, 0})
+	amt.scsiDev(0, []byte{0x2a, 0, 0, 0, 0, 5, 0, 0, 2, 0, 0, 0}) // WRITE(10) lba 5, 2 sectors
+	for i := byte(1); i <= 2; i++ {
+		amt.msg(cmdDataFromHost, []byte{0, 0x00, 0x02, 0, 0, 0})
+		amt.buf.Write(bytes.Repeat([]byte{0xA0 + i}, 512))
+	}
+	amt.scsiDev(0, []byte{0x5a, 0, 0x05, 0, 0, 0, 0, 0, 0x40, 0}) // MODE SENSE(10): not write protected
+
+	var out bytes.Buffer
+	s := New(bufio.NewReader(&amt.buf), &out)
+	s.Floppy = &Medium{R: img, W: img, Size: int64(len(img.b))}
+	if err := s.Run(); err != io.EOF {
+		t.Fatalf("Run: %v", err)
+	}
+	m := parse(t, out.Bytes())
+	// open, toggle, get data, get data, write ok, mode sense
+	if len(m) != 6 || m[2][0][0] != cmdGetDataFromHost || m[3][0][0] != cmdGetDataFromHost {
+		t.Fatalf("messages: %d", len(m))
+	}
+	if b := m[4][1]; m[4][0][0] != cmdCommandEnd || b[19] != 0x50 {
+		t.Errorf("write end: %x", b)
+	}
+	if img.b[5*512] != 0xA1 || img.b[6*512] != 0xA2 || img.b[7*512] != 0 || img.b[5*512-1] != 0 {
+		t.Errorf("image content wrong")
+	}
+	if p := m[5][1][26:]; p[3]&0x80 != 0 {
+		t.Errorf("write protect bit set on writable floppy")
+	}
+	if s.Stats.BytesWritten.Load() != 1024 {
+		t.Errorf("bytes written %d", s.Stats.BytesWritten.Load())
+	}
+}

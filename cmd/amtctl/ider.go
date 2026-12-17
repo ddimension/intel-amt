@@ -17,7 +17,7 @@ import (
 var iderStartModes = map[string]int{"graceful": ider.StartGraceful, "now": ider.StartNow, "reboot": ider.StartOnReboot}
 
 func cmdIDER(o opts, args []string) error {
-	usage := usageError("ider status | ider mount [cd=]<image.iso> [floppy=<image.img>] [graceful|now|reboot] | ider enable|disable [-n] | ider listener on|off [-n]")
+	usage := usageError("ider status | ider mount [cd=]<image.iso> [floppy=|floppy-rw=<image.img>] [graceful|now|reboot] | ider enable|disable [-n] | ider listener on|off [-n]")
 	if len(args) == 0 {
 		return usage
 	}
@@ -28,13 +28,13 @@ func cmdIDER(o opts, args []string) error {
 	case "status":
 		return cmdSOL(o, []string{"status"})
 	case "mount":
-		mode, cd, floppy := "graceful", "", ""
+		mode, cd, floppy, floppyRW := "graceful", "", "", false
 		for _, a := range args[1:] {
 			switch k, v, ok := strings.Cut(a, "="); {
 			case ok && k == "cd" && cd == "":
 				cd = v
-			case ok && k == "floppy" && floppy == "":
-				floppy = v
+			case ok && (k == "floppy" || k == "floppy-rw") && floppy == "":
+				floppy, floppyRW = v, k == "floppy-rw"
 			case !ok && iderStartModes[a] != 0:
 				mode = a
 			case !ok && cd == "":
@@ -46,12 +46,12 @@ func cmdIDER(o opts, args []string) error {
 		if cd == "" && floppy == "" {
 			return usage
 		}
-		return iderMount(o, cd, floppy, mode, iderStartModes[mode])
+		return iderMount(o, cd, floppy, floppyRW, mode, iderStartModes[mode])
 	}
 	return usage
 }
 
-func iderMount(o opts, cdPath, floppyPath, mode string, start int) error {
+func iderMount(o opts, cdPath, floppyPath string, floppyRW bool, mode string, start int) error {
 	if o.host == "" {
 		return errors.New("ider mount needs -H <amt-ip>: AMT offers IDE-R only over the network")
 	}
@@ -67,17 +67,21 @@ func iderMount(o opts, cdPath, floppyPath, mode string, start int) error {
 		what = append(what, fmt.Sprintf("%s (%.1f MiB) as CD/DVD", cdPath, float64(size)/(1<<20)))
 	}
 	if floppyPath != "" {
-		f, size, err := ider.OpenFloppy(floppyPath)
+		f, size, err := ider.OpenFloppy(floppyPath, floppyRW)
 		if err != nil {
 			return err
 		}
 		defer f.Close()
 		floppy = &ider.Medium{R: f, Size: size}
+		access := "read-only"
+		if floppyRW {
+			floppy.W, access = f, "writable"
+		}
 		kind := "floppy"
 		if size>>9 > 2880 {
 			kind = "LS-120 floppy"
 		}
-		what = append(what, fmt.Sprintf("%s (%.2f MiB) as read-only %s", floppyPath, float64(size)/(1<<20), kind))
+		what = append(what, fmt.Sprintf("%s (%.2f MiB) as %s %s", floppyPath, float64(size)/(1<<20), access, kind))
 	}
 	c, err := wsmanClient(o) // only for user and password
 	if err != nil {
@@ -112,8 +116,8 @@ func iderMount(o opts, cdPath, floppyPath, mode string, start int) error {
 	defer tick.Stop()
 	var last int64
 	report := func() {
-		fmt.Fprintf(os.Stderr, "IDE-R: %d commands, %.1f MiB read\n",
-			srv.Stats.Commands.Load(), float64(srv.Stats.BytesRead.Load())/(1<<20))
+		fmt.Fprintf(os.Stderr, "IDE-R: %d commands, %.1f MiB read, %.2f MiB written\n",
+			srv.Stats.Commands.Load(), float64(srv.Stats.BytesRead.Load())/(1<<20), float64(srv.Stats.BytesWritten.Load())/(1<<20))
 	}
 	for {
 		select {
@@ -132,7 +136,7 @@ func iderMount(o opts, cdPath, floppyPath, mode string, start int) error {
 			return fmt.Errorf("IDE-R: %w", err)
 		case <-tick.C:
 			// Report only actual data transfer; the host OS polls the drive constantly.
-			if n := srv.Stats.BytesRead.Load(); n != last {
+			if n := srv.Stats.BytesRead.Load() + srv.Stats.BytesWritten.Load(); n != last {
 				last = n
 				report()
 			}
