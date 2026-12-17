@@ -16,9 +16,12 @@ import (
 var iderStartModes = map[string]int{"graceful": ider.StartGraceful, "now": ider.StartNow, "reboot": ider.StartOnReboot}
 
 func cmdIDER(o opts, args []string) error {
-	usage := usageError("ider status | ider mount <image.iso> [graceful|now|reboot]")
+	usage := usageError("ider status | ider mount <image.iso> [graceful|now|reboot] | ider enable|disable [-n] | ider listener on|off [-n]")
 	if len(args) == 0 {
 		return usage
+	}
+	if args[0] == "enable" || args[0] == "disable" || args[0] == "listener" {
+		return redirSwitch(o, "ider", args)
 	}
 	switch args[0] {
 	case "status":

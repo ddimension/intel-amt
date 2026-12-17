@@ -26,7 +26,13 @@ const solHelp = "\r\nSupported escape sequences (at the start of a line):\r\n" +
 	"  ~~  send a single ~\r\n"
 
 func cmdSOL(o opts, args []string) error {
-	usage := usageError("sol status | sol activate")
+	usage := usageError("sol status | sol activate | sol enable|disable [-n] | sol listener on|off [-n]")
+	if len(args) == 0 {
+		return usage
+	}
+	if args[0] == "enable" || args[0] == "disable" || args[0] == "listener" {
+		return redirSwitch(o, "sol", args)
+	}
 	if len(args) != 1 {
 		return usage
 	}

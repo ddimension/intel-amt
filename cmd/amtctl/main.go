@@ -80,7 +80,13 @@ commands:
   ider status       same as sol status (shared redirection service)
   ider mount <image.iso> [graceful|now|reboot]
                     serve a local ISO as CD/DVD drive to the host (-H only)
-                    until Ctrl-C; boot from it with "bootdev ider cycle"
+                    until Ctrl-C; boot from it with "bootdev ider cycle".
+                    AMT 11+ presents it to the host as USB drive (USB-R)
+  sol|ider enable|disable [-n]
+                    switch SOL or IDE-R/USB-R in the redirection service
+  sol|ider listener on|off [-n]
+                    open/close the redirection ports 16994/16995 (SOL,
+                    IDE-R and KVM proxy via=redir need it)
   kvm status|check|enable|disable
                     check: test the VNC (RFB) password on port 5900 (-H)
   mei status        host-ME interface: state, users, AMTHI/LME connect test
