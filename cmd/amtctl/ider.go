@@ -102,15 +102,6 @@ func iderMount(o opts, cdPath, floppyPath string, floppyRW bool, mode string, st
 		srv := ider.New(r, w)
 		srv.CD, srv.Floppy = cd, floppy
 		srv.Start, srv.Debug = start, dbg
-		// Experiments: AMTCTL_IDER_COMPAT=amtider and/or ua (comma separated).
-		for _, v := range strings.Split(os.Getenv("AMTCTL_IDER_COMPAT"), ",") {
-			switch v {
-			case "amtider":
-				srv.AmtiderCompat = true
-			case "ua": // MeshCommander: unit attention on first TEST UNIT READY
-				srv.UnitAttention = true
-			}
-		}
 		return srv, conn, nil
 	}
 	srv, conn, err := connect()

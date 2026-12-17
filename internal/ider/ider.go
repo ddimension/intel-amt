@@ -72,15 +72,6 @@ type Server struct {
 	Start  int     // StartOnReboot, StartGraceful or StartNow
 	Debug  func(string, ...any)
 	Stats  Stats
-	// AmtiderCompat builds replies like amtterm's amtider instead of
-	// MeshCommander: byte count registers set for DMA (not PIO), no DMA
-	// attribute bit, no drive-select mask in the good status (experiment).
-	AmtiderCompat bool
-	// UnitAttention answers the first TEST UNIT READY of each device with
-	// 6/28 "medium may have changed" once per session, like MeshCommander
-	// (experiment; default is to report ready at once).
-	UnitAttention bool
-	uaSent        [2]bool
 	// Enabled is called once AMT confirmed the device toggle.
 	Enabled func()
 
@@ -178,7 +169,7 @@ func (s *Server) send(cmd byte, data []byte, completed, dma bool) error {
 	if cmd > 50 && completed {
 		attr = 2
 	}
-	if dma && !s.AmtiderCompat {
+	if dma {
 		attr++
 	}
 	b := []byte{cmd, 0, 0, attr, 0, 0, 0, 0}
@@ -196,11 +187,7 @@ func (s *Server) send(cmd byte, data []byte, completed, dma bool) error {
 
 // endGood reports successful completion of an ATAPI command.
 func (s *Server) endGood(dev byte) error {
-	mask := byte(0xc5)
-	if s.AmtiderCompat {
-		mask = 0x85
-	}
-	return s.send(cmdCommandEnd, []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, mask, 0, 3, 0, 0, 0, dev, 0x50, 0, 0, 0}, true, false)
+	return s.send(cmdCommandEnd, []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xc5, 0, 3, 0, 0, 0, dev, 0x50, 0, 0, 0}, true, false)
 }
 
 // endError reports CHECK CONDITION with sense key / ASC / ASCQ.
@@ -211,7 +198,7 @@ func (s *Server) endError(dev, sense, asc, ascq byte) error {
 func (s *Server) dataToHost(dev byte, completed bool, data []byte, dma bool) error {
 	n := len(data)
 	dmalen := n
-	if dma != s.AmtiderCompat {
+	if dma {
 		dmalen = 0
 	}
 	mode := byte(0xb5)
@@ -467,10 +454,6 @@ func (s *Server) scsi(dev, devFlags byte, cdb []byte, dma bool) error {
 	case 0x00: // TEST UNIT READY
 		if !present {
 			return s.endError(dev, 0x02, 0x3a, 0) // medium not present
-		}
-		if i := map[bool]int{false: 0, true: 1}[cd]; s.UnitAttention && !s.uaSent[i] {
-			s.uaSent[i] = true
-			return s.endError(dev, 0x06, 0x28, 0)
 		}
 		return s.endGood(dev)
 	case 0x08: // READ(6)
