@@ -118,13 +118,17 @@ commands:
   hostname set [name=] [domain=] [shared=on|off] [osfqdn=]
                [dhcp-hostname=on|off] [ddns=on|off] [-n]
   kvm view [gvncviewer|remmina|vncviewer] [via=redir|5900] [cd=ISO]
-           [floppy=|floppy-rw=IMG] [ider=graceful|now|reboot] [sol[=nobios]]
+           [floppy=|floppy-rw=IMG] [ider=graceful|now|reboot]
+           [boot[=cycle|reset|on]] [sol[=nobios]]
                     start the proxy on a free port and open a viewer
                     (default: first found of gvncviewer, remmina,
                     vncviewer); ends when the viewer is closed (-H).
                     cd=/floppy=: IDE-R in the same call (see ider mount);
                     sol: SOL console in this terminal (see sol activate),
-                    ~. ends everything. Without sol, "BIOS output on SOL"
+                    ~. ends everything. boot: once the CD is attached, set
+                    "bootdev ider" (next boot only); =cycle|reset|on also
+                    triggers that power action (hard). An unused override
+                    is cleared at the end. Without sol, "BIOS output on SOL"
                     is switched off for the session (BIOS on screen) and
                     restored afterwards. AMT reconnects are immediate
   kvm proxy [listen=ADDR:PORT] [via=redir|5900] [viewer[=NAME]] [cd=…] [floppy=…] [sol]

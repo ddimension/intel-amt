@@ -1,6 +1,7 @@
 package main
 
 import (
+	"amtctl/internal/wsman"
 	"errors"
 	"fmt"
 	"io"
@@ -34,7 +35,8 @@ func kvmProxy(o opts, args []string) error {
 	}
 	listen, via, viewer, listenSet := "127.0.0.1:5910", "redir", "", false
 	var cd, floppy, iderStart string
-	var floppyRW, sol, solBIOS bool
+	var floppyRW, sol, solBIOS, boot bool
+	var bootAction string
 	for _, a := range args {
 		k, v, ok := strings.Cut(a, "=")
 		switch {
@@ -44,6 +46,10 @@ func kvmProxy(o opts, args []string) error {
 			floppy, floppyRW = v, k == "floppy-rw"
 		case ok && k == "ider" && iderStartModes[v] != 0:
 			iderStart = v
+		case !ok && k == "boot":
+			boot = true
+		case ok && k == "boot" && (v == "cycle" || v == "reset" || v == "on"):
+			boot, bootAction = true, v
 		case !ok && k == "sol", ok && k == "sol" && v == "nobios":
 			sol, solBIOS = true, !ok
 		case ok && k == "listen":
@@ -56,7 +62,7 @@ func kvmProxy(o opts, args []string) error {
 				viewer = v
 			}
 		default:
-			return usageError("kvm proxy [listen=ADDR:PORT] [via=redir|5900] [viewer[=auto|gvncviewer|remmina|vncviewer]] [cd=ISO] [floppy=|floppy-rw=IMG] [ider=graceful|now|reboot] [sol[=nobios]]")
+			return usageError("kvm proxy [listen=ADDR:PORT] [via=redir|5900] [viewer[=auto|gvncviewer|remmina|vncviewer]] [cd=ISO] [floppy=|floppy-rw=IMG] [ider=graceful|now|reboot] [boot[=cycle|reset|on]] [sol[=nobios]]")
 		}
 	}
 	var vw *viewerCmd
@@ -161,6 +167,31 @@ func kvmProxy(o opts, args []string) error {
 	stop, quit := make(chan struct{}), make(chan struct{})
 	var wg sync.WaitGroup
 	defer func() { close(stop); wg.Wait() }()
+	var onAttached func()
+	if boot {
+		if cd == "" {
+			return errors.New("boot needs cd=ISO")
+		}
+		// One-time boot from the IDE-R CD once AMT has attached it; a
+		// still pending override is cleared when the call ends.
+		args := []string{"ider"}
+		if sol && solBIOS {
+			args = append(args, "sol") // keep BIOS output on SOL
+		}
+		if bootAction != "" {
+			args = append(args, bootAction)
+		}
+		onAttached = func() {
+			if err := cmdBootdev(o, args); err != nil {
+				fmt.Fprintf(os.Stderr, "amtctl: bootdev ider: %v\r\n", err)
+			}
+		}
+		restore, err := bootRestorer(o)
+		if err != nil {
+			return err
+		}
+		defer restore()
+	}
 	if cd != "" || floppy != "" {
 		if iderStart == "" {
 			iderStart = "graceful"
@@ -168,7 +199,7 @@ func kvmProxy(o opts, args []string) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := iderMount(o, cd, floppy, floppyRW, iderStart, iderStartModes[iderStart], stop, sol); err != nil {
+			if err := iderMount(o, cd, floppy, floppyRW, iderStart, iderStartModes[iderStart], stop, sol, onAttached); err != nil {
 				fmt.Fprintf(os.Stderr, "amtctl: %v\r\n", err)
 			}
 		}()
@@ -299,4 +330,43 @@ func runViewer(o opts, vw *viewerCmd, addr *net.TCPAddr, p *vncproxy.Proxy, logf
 			return fmt.Errorf("%s did not connect to the proxy", vw.name)
 		}
 	}
+}
+
+// bootRestorer records the boot override state before "boot" changes it
+// and returns a function that puts it back: with no override before, any
+// override left at the end (used or not) is cleared with "bootdev none".
+// A previously set override is left alone.
+func bootRestorer(o opts) (func(), error) {
+	c, err := wsmanClient(o)
+	if err != nil {
+		return nil, err
+	}
+	src, _, err := bootOverride(c)
+	if err != nil {
+		return nil, err
+	}
+	cur, err := readBootSettings(c)
+	if err != nil {
+		return nil, err
+	}
+	if src != "" || wsman.FieldValue(cur, "UseIDER") == "true" {
+		fmt.Fprintf(os.Stderr, "amtctl: a boot override was already set (%s); it will not be restored\r\n", dash(src))
+		return func() {}, nil
+	}
+	return func() {
+		src, _, err := bootOverride(c)
+		cur, err2 := readBootSettings(c)
+		if err != nil || err2 != nil {
+			fmt.Fprintf(os.Stderr, "amtctl: boot state not restored: %v %v\r\n", err, err2)
+			return
+		}
+		if src == "" && wsman.FieldValue(cur, "UseIDER") != "true" {
+			return
+		}
+		if err := cmdBootdev(o, []string{"none"}); err != nil {
+			fmt.Fprintf(os.Stderr, "amtctl: boot state not restored: %v\r\n", err)
+			return
+		}
+		fmt.Fprint(os.Stderr, "boot override cleared (back to BIOS boot order)\r\n")
+	}, nil
 }

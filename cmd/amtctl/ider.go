@@ -46,14 +46,14 @@ func cmdIDER(o opts, args []string) error {
 		if cd == "" && floppy == "" {
 			return usage
 		}
-		return iderMount(o, cd, floppy, floppyRW, mode, iderStartModes[mode], nil, false)
+		return iderMount(o, cd, floppy, floppyRW, mode, iderStartModes[mode], nil, false, nil)
 	}
 	return usage
 }
 
 // iderMount serves the images until Ctrl-C, the end of the session or stop
 // is closed. quiet suppresses the transfer progress lines.
-func iderMount(o opts, cdPath, floppyPath string, floppyRW bool, mode string, start int, stop <-chan struct{}, quiet bool) error {
+func iderMount(o opts, cdPath, floppyPath string, floppyRW bool, mode string, start int, stop <-chan struct{}, quiet bool, onAttached func()) error {
 	if o.host == "" {
 		return errors.New("ider mount needs -H <amt-ip>: AMT offers IDE-R only over the network")
 	}
@@ -110,6 +110,9 @@ func iderMount(o opts, cdPath, floppyPath string, floppyRW bool, mode string, st
 		}
 		fmt.Fprintf(os.Stderr, "IDE-R: %s attached on %s (start: %s).%s\r\n",
 			strings.Join(what, ", "), o.host, mode, hint)
+		if onAttached != nil {
+			go onAttached()
+		}
 	}
 
 	sig := make(chan os.Signal, 1)
