@@ -31,7 +31,8 @@ type Config struct {
 
 // Proxy serves standard VNC clients from one shared AMT KVM session.
 type Proxy struct {
-	cfg Config
+	lostAt time.Time // start of the current outage (upstream goroutine only)
+	cfg    Config
 
 	mu      sync.Mutex
 	fb      *frameBuffer
@@ -93,25 +94,31 @@ func (p *Proxy) clientCount() int {
 	return len(p.clients)
 }
 
+// Reconnect pacing: the first attempt goes out at once, then every
+// retryEvery, so a host reset (AMT drops KVM) costs as little as possible.
+var retryEvery = 200 * time.Millisecond
+
 func (p *Proxy) upstreamLoop() {
-	backoff := time.Second
 	for {
 		if p.clientCount() == 0 {
+			p.lostAt = time.Time{}
 			<-p.kick
 			continue
 		}
-		start := time.Now()
 		err := p.runUpstream()
 		if p.clientCount() == 0 {
 			p.logf("AMT KVM session closed (no clients)")
 			continue
 		}
-		if time.Since(start) > 30*time.Second {
-			backoff = time.Second
+		if p.lostAt.IsZero() { // a working session ended: retry at once
+			p.lostAt = time.Now()
+			p.logf("AMT KVM connection lost: %v; reconnecting", err)
+			continue
 		}
-		p.logf("AMT KVM connection lost: %v; reconnecting in %s", err, backoff)
-		time.Sleep(backoff)
-		backoff = min(backoff*2, 10*time.Second)
+		if p.cfg.Debug != nil {
+			p.cfg.Debug("reconnect attempt failed after %d ms: %v", time.Since(p.lostAt).Milliseconds(), err)
+		}
+		time.Sleep(retryEvery)
 	}
 }
 
@@ -152,7 +159,12 @@ func (p *Proxy) runUpstream() error {
 	p.upMu.Lock()
 	p.up = a
 	p.upMu.Unlock()
-	p.logf("AMT KVM connected: %dx%d, %d bpp", a.w0, a.h0, a.pf.BPP)
+	if p.lostAt.IsZero() {
+		p.logf("AMT KVM connected: %dx%d, %d bpp", a.w0, a.h0, a.pf.BPP)
+	} else {
+		p.logf("AMT KVM reconnected after %d ms: %dx%d", time.Since(p.lostAt).Milliseconds(), a.w0, a.h0)
+		p.lostAt = time.Time{}
+	}
 
 	// Close the session when the last client has been gone for Grace.
 	done := make(chan struct{})

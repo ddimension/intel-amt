@@ -96,7 +96,7 @@ func kvmProxy(o opts, args []string) error {
 			return err
 		}
 		user, pass := c.Username, c.Password
-		dial, _ := dialer(o, portRedir, portRedirTLS, 15*time.Second)
+		dial, _ := dialer(o, portRedir, portRedirTLS, redirDialTimeout(o))
 		cfg.UpstreamNone = true
 		cfg.Dial = func() (io.Reader, io.Writer, io.Closer, error) {
 			return redir.DialKVM(dial, user, pass, 15*time.Second, dbg)

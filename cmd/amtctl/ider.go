@@ -93,7 +93,7 @@ func iderMount(o opts, cdPath, floppyPath string, floppyRW bool, mode string, st
 	if o.verbose {
 		dbg = func(f string, a ...any) { fmt.Fprintf(os.Stderr, "debug: "+f+"\n", a...) }
 	}
-	dial, _ := dialer(o, portRedir, portRedirTLS, 15*time.Second)
+	dial, _ := dialer(o, portRedir, portRedirTLS, redirDialTimeout(o))
 	r, w, conn, err := redir.DialIDER(dial, c.Username, c.Password, 15*time.Second, dbg)
 	if err != nil {
 		return fmt.Errorf("IDE-R %s: %w", o.host, err)
