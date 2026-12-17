@@ -1,0 +1,7 @@
+# Build-Ausgaben liegen in /vol/release/intel-amt
+build/
+*.log
+.claude/settings.local.json
+
+# Zugangsdaten – niemals committen
+secret/

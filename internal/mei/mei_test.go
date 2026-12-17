@@ -1,0 +1,14 @@
+package mei
+
+import "testing"
+
+func TestParseGUID(t *testing.T) {
+	g, err := ParseGUID(GUIDAMTHI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := [16]byte{0x28, 0x00, 0xf8, 0x12, 0xb7, 0xb4, 0x2d, 0x4b, 0xac, 0xa8, 0x46, 0xe0, 0xff, 0x65, 0x81, 0x4c}
+	if g != want {
+		t.Fatalf("got % x", g)
+	}
+}
