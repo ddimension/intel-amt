@@ -30,8 +30,25 @@ jobs:
               -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" \
               -o dist/amtctl-linux-$arch ./cmd/amtctl
           done
-          cd dist && sha256sum amtctl-* > SHA256SUMS
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct); export SOURCE_DATE_EPOCH
+          for pair in amd64:amd64 arm64:arm64 386:i386; do
+            scripts/build-deb.sh "dist/amtctl-linux-${pair%%:*}" "${pair#*:}" "$GITHUB_REF_NAME" dist
+          done
+          cd dist && sha256sum amtctl-* amtctl_*.deb > SHA256SUMS
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
+      # Publish the .debs in the APT repository ddimension/debian_repository
+      # (workflow import, list .github/ci/imports there). Needs the secret
+      # DEBIAN_REPOSITORY_TOKEN: a fine-grained token with "Contents: read and
+      # write" on that repository only. debian_repository has no schedule.
+      - name: Trigger the APT repository import
+        env:
+          GH_TOKEN: ${{ secrets.DEBIAN_REPOSITORY_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::DEBIAN_REPOSITORY_TOKEN not set: run the import workflow of ddimension/debian_repository by hand"; exit 1
+          fi
+          gh api repos/ddimension/debian_repository/dispatches -f event_type=release-import \
+            -f "client_payload[repo]=$GITHUB_REPOSITORY"

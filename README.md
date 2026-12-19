@@ -29,7 +29,13 @@ Tested with AMT 7.1, 12.0 and 16.1.
 
 ## Install
 
-Download a binary from the [releases](../../releases) page, or build it:
+Debian packages (amd64, arm64, i386) are in the signed APT repository
+[ddimension.github.io/debian_repository](https://ddimension.github.io/debian_repository/)
+(set-up instructions there), then `sudo apt install amtctl`. The package
+installs `/usr/sbin/amtctl` and the clock sync timer (not enabled:
+`systemctl enable --now amt-time-sync.timer`).
+
+Or download a binary or `.deb` from the [releases](../../releases) page, or build it:
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -o amtctl ./cmd/amtctl
